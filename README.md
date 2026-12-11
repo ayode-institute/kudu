@@ -20,6 +20,10 @@ version the transition started from and produced, and the UTC time of the
 commit. A later reader can therefore answer who held a resource, when the hold
 began, how long it lasted, and why it ended.
 
+![A greater kudu in Kruger National Park, South Africa](https://upload.wikimedia.org/wikipedia/commons/thumb/8/80/Greater_kudu_%28Tragelaphus_strepsiceros%29_male_Kruger.jpg/960px-Greater_kudu_%28Tragelaphus_strepsiceros%29_male_Kruger.jpg)
+
+*A greater kudu (Tragelaphus strepsiceros) in Kruger National Park, South Africa. Photograph: Charles J. Sharp, CC BY-SA 4.0, via [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Greater_kudu_%28Tragelaphus_strepsiceros%29_male_Kruger.jpg).*
+
 **Status: initial implementation.** The library, command line tool and tests
 implement the contract below. Read [Limits](#limits) before relying on it for
 valuable work.
