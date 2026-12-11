@@ -220,6 +220,25 @@ is unknown, whose leases exceed capacity, whose fences move backwards, or whose
 recent window disagrees with its sequence is refused as corrupt rather than
 silently repaired.
 
+## The lease id is a capability
+
+`leaseId` is minted inside the acquiring transaction — `lse_<document seq>_<128
+random bits>` — and written with the lease in the same compare-and-swap. The
+store owns it: there is no request field that lets a caller choose one.
+
+It is the *use* capability, not the *ownership* capability. The token proves
+ownership and is required to renew, shrink or release; the id alone lets a
+process verify or read a lease, which is what a protected service needs.
+
+- `Acquire` returns it once, beside the token.
+- `Get(id)` returns the whole node — resources with fences, holder, labels,
+  purpose and timings — for a caller that already knows the id.
+- `Verify(id, resources)` answers whether that lease currently holds them.
+- `Status` does **not** enumerate ids: a listing returns holder summaries, the
+  caller's own leases (`StatusRequest.Holder`) carry their ids, and
+  `StatusRequest.IncludeIDs` returns all of them for an operator or the CLI.
+- No returned view carries `tokenHash`.
+
 ## History
 
 Each transition is appended to `_leases/@history-YYYYMMDD`, where the day is

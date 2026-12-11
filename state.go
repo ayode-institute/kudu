@@ -305,6 +305,8 @@ func validateLabels(labels map[string]string) error {
 }
 
 func leaseView(lease Lease, now time.Time) LeaseView {
+	// The token hash never leaves the store, in any view.
+	lease.TokenHash = ""
 	expired := !lease.ExpiresAt.After(now)
 	remaining := int64(0)
 	if !expired {
