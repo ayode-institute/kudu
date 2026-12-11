@@ -1,0 +1,314 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package kudu
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+)
+
+func defaultPolicy() Policy {
+	return Policy{
+		DefaultCapacity: 1,
+		MinTTLSeconds:   MinTTLSeconds,
+		MaxTTLSeconds:   MaxTTLSeconds,
+	}
+}
+
+func (p Policy) capacity(resource string) int {
+	if p.Capacity != nil {
+		if n, ok := p.Capacity[resource]; ok && n > 0 {
+			return n
+		}
+	}
+	if p.DefaultCapacity > 0 {
+		return p.DefaultCapacity
+	}
+	return 1
+}
+
+func (p Policy) validate() error {
+	if p.DefaultCapacity < 1 {
+		return fmt.Errorf("%w: default capacity must be at least 1", ErrCorruptState)
+	}
+	if p.MinTTLSeconds < 1 {
+		return fmt.Errorf("%w: minimum ttl must be positive", ErrCorruptState)
+	}
+	if p.MaxTTLSeconds < p.MinTTLSeconds {
+		return fmt.Errorf("%w: maximum ttl is below minimum ttl", ErrCorruptState)
+	}
+	for resource, capacity := range p.Capacity {
+		if resource == "" {
+			return fmt.Errorf("%w: capacity names an empty resource", ErrCorruptState)
+		}
+		if capacity < 1 {
+			return fmt.Errorf("%w: capacity for %q must be at least 1", ErrCorruptState, resource)
+		}
+	}
+	return nil
+}
+
+func (p Policy) checkTTL(seconds int) error {
+	if seconds < p.MinTTLSeconds || seconds > p.MaxTTLSeconds {
+		return fmt.Errorf("%w: ttl must be between %ds and %ds", ErrInvalidRequest, p.MinTTLSeconds, p.MaxTTLSeconds)
+	}
+	return nil
+}
+
+func decodeState(data []byte) (*State, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("%w: empty document", ErrCorruptState)
+	}
+	var st State
+	if err := json.Unmarshal(trimmed, &st); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCorruptState, err)
+	}
+	if st.Format != StateFormat {
+		return nil, fmt.Errorf("%w: %q", ErrUnsupportedState, st.Format)
+	}
+	return &st, nil
+}
+
+func encodeState(st *State) ([]byte, error) {
+	if st.Leases == nil {
+		st.Leases = []Lease{}
+	}
+	if st.Recent == nil {
+		st.Recent = []Transition{}
+	}
+	if st.Fences == nil {
+		st.Fences = map[string]uint64{}
+	}
+	b, err := json.Marshal(st)
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+func (s *State) lease(id string) *Lease {
+	for i := range s.Leases {
+		if s.Leases[i].ID == id {
+			return &s.Leases[i]
+		}
+	}
+	return nil
+}
+
+func (s *State) removeLease(id string) *Lease {
+	for i := range s.Leases {
+		if s.Leases[i].ID == id {
+			lease := s.Leases[i]
+			s.Leases = append(s.Leases[:i], s.Leases[i+1:]...)
+			return &lease
+		}
+	}
+	return nil
+}
+
+func addTransition(s *State, fromVersion string, row Transition) Transition {
+	s.Seq++
+	row.Format = HistoryFormat
+	row.Seq = s.Seq
+	row.StateRef.Seq = s.Seq
+	row.StateRef.WriteID = s.WriteID
+	row.StateRef.FromVersion = fromVersion
+	s.Recent = append(s.Recent, row)
+	trimRecent(s)
+	return row
+}
+
+func trimRecent(s *State) {
+	if len(s.Recent) <= RecentLimit {
+		return
+	}
+	s.Recent = append([]Transition(nil), s.Recent[len(s.Recent)-RecentLimit:]...)
+}
+
+func validateState(st *State, now time.Time) error {
+	if st.Format != StateFormat {
+		return fmt.Errorf("%w: %q", ErrUnsupportedState, st.Format)
+	}
+	if st.Seq == 0 {
+		return fmt.Errorf("%w: sequence must be positive", ErrCorruptState)
+	}
+	if strings.TrimSpace(st.WriteID) == "" {
+		return fmt.Errorf("%w: write id is missing", ErrCorruptState)
+	}
+	if st.WrittenAt.IsZero() {
+		return fmt.Errorf("%w: written time is missing", ErrCorruptState)
+	}
+	if strings.TrimSpace(st.Writer.Service) == "" || st.Writer.PID <= 0 {
+		return fmt.Errorf("%w: writer identity is incomplete", ErrCorruptState)
+	}
+	if err := st.Policy.validate(); err != nil {
+		return err
+	}
+	if st.History.RetentionDays < 0 {
+		return fmt.Errorf("%w: retention days must not be negative", ErrCorruptState)
+	}
+	if st.History.OldestRetainedDay != "" {
+		if _, err := time.Parse("20060102", st.History.OldestRetainedDay); err != nil {
+			return fmt.Errorf("%w: oldest retained day %q", ErrCorruptState, st.History.OldestRetainedDay)
+		}
+	}
+	for resource, fence := range st.Fences {
+		if resource == "" || fence == 0 {
+			return fmt.Errorf("%w: invalid fence entry", ErrCorruptState)
+		}
+	}
+	ids := make(map[string]bool, len(st.Leases))
+	active := make(map[string]int, len(st.Leases))
+	for i := range st.Leases {
+		lease := &st.Leases[i]
+		if lease.ID == "" || ids[lease.ID] {
+			return fmt.Errorf("%w: duplicate or empty lease id %q", ErrCorruptState, lease.ID)
+		}
+		ids[lease.ID] = true
+		if lease.Status != "held" {
+			return fmt.Errorf("%w: lease %s has status %q", ErrCorruptState, lease.ID, lease.Status)
+		}
+		if !validTokenHash(lease.TokenHash) {
+			return fmt.Errorf("%w: lease %s has an invalid token hash", ErrCorruptState, lease.ID)
+		}
+		if strings.TrimSpace(lease.Holder.Producer) == "" {
+			return fmt.Errorf("%w: lease %s has no producer", ErrCorruptState, lease.ID)
+		}
+		for field, value := range map[string]string{
+			"producer": lease.Holder.Producer,
+			"subject":  lease.Holder.Subject,
+			"run":      lease.Holder.Run,
+			"instance": lease.Holder.Instance,
+		} {
+			if err := validateText(field, value, MaxIdentityBytes); err != nil {
+				return err
+			}
+		}
+		if err := validateLabels(lease.Holder.Labels); err != nil {
+			return err
+		}
+		if err := validProcess(lease.Holder.Process); err != nil {
+			return fmt.Errorf("%w: lease %s: %v", ErrCorruptState, lease.ID, err)
+		}
+		if err := validateText("purpose", lease.Purpose, MaxPurposeBytes); err != nil {
+			return err
+		}
+		if err := validateLabels(lease.Labels); err != nil {
+			return err
+		}
+		if lease.RequestedAt.IsZero() || lease.AcquiredAt.IsZero() || lease.RenewedAt.IsZero() {
+			return fmt.Errorf("%w: lease %s has incomplete timing", ErrCorruptState, lease.ID)
+		}
+		if lease.TTLSeconds <= 0 || !lease.ExpiresAt.After(lease.AcquiredAt) {
+			return fmt.Errorf("%w: lease %s has an invalid lifetime", ErrCorruptState, lease.ID)
+		}
+		names := resourceNames(lease.Resources)
+		normalized, err := NormalizeResources(names)
+		if err != nil {
+			return fmt.Errorf("%w: lease %s: %v", ErrCorruptState, lease.ID, err)
+		}
+		if !sameStrings(names, normalized) {
+			return fmt.Errorf("%w: lease %s resources are not canonical", ErrCorruptState, lease.ID)
+		}
+		seen := make(map[string]bool, len(lease.Resources))
+		for _, grant := range lease.Resources {
+			if seen[grant.Resource] {
+				return fmt.Errorf("%w: lease %s repeats resource %q", ErrCorruptState, lease.ID, grant.Resource)
+			}
+			seen[grant.Resource] = true
+			if grant.GrantedAt.IsZero() || grant.Fence == 0 {
+				return fmt.Errorf("%w: lease %s has an incomplete grant", ErrCorruptState, lease.ID)
+			}
+			if st.Fences[grant.Resource] < grant.Fence {
+				return fmt.Errorf("%w: lease %s has a fence ahead of the counter", ErrCorruptState, lease.ID)
+			}
+			if lease.ExpiresAt.After(now) {
+				active[grant.Resource]++
+			}
+		}
+	}
+	for resource, count := range active {
+		if count > st.Policy.capacity(resource) {
+			return fmt.Errorf("%w: resource %q has %d holders for capacity %d",
+				ErrCorruptState, resource, count, st.Policy.capacity(resource))
+		}
+	}
+	if len(st.Recent) == 0 {
+		return fmt.Errorf("%w: transition window is empty", ErrCorruptState)
+	}
+	if len(st.Recent) > RecentLimit {
+		return fmt.Errorf("%w: transition window exceeds %d rows", ErrCorruptState, RecentLimit)
+	}
+	var previous uint64
+	for i, row := range st.Recent {
+		if row.Format != HistoryFormat {
+			return fmt.Errorf("%w: transition %d has format %q", ErrCorruptState, row.Seq, row.Format)
+		}
+		if row.Seq == 0 || row.Seq <= previous {
+			return fmt.Errorf("%w: transition sequence is not increasing", ErrCorruptState)
+		}
+		if row.StateRef.Seq != row.Seq {
+			return fmt.Errorf("%w: transition %d state sequence disagrees", ErrCorruptState, row.Seq)
+		}
+		if row.TS.IsZero() {
+			return fmt.Errorf("%w: transition %d has no time", ErrCorruptState, row.Seq)
+		}
+		previous = row.Seq
+		if i == len(st.Recent)-1 {
+			if row.Seq != st.Seq {
+				return fmt.Errorf("%w: last transition %d does not match state sequence %d", ErrCorruptState, row.Seq, st.Seq)
+			}
+			if row.StateRef.WriteID != st.WriteID {
+				return fmt.Errorf("%w: last transition does not name the state write", ErrCorruptState)
+			}
+		}
+	}
+	return nil
+}
+
+func validTokenHash(hash string) bool {
+	const prefix = "sha256:"
+	if !strings.HasPrefix(hash, prefix) || len(hash) != len(prefix)+64 {
+		return false
+	}
+	_, err := hex.DecodeString(hash[len(prefix):])
+	return err == nil && strings.ToLower(hash[len(prefix):]) == hash[len(prefix):]
+}
+
+func validateText(field, text string, limit int) error {
+	if len(text) > limit {
+		return fmt.Errorf("%w: %s exceeds %d bytes", ErrInvalidRequest, field, limit)
+	}
+	for _, r := range text {
+		if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
+			return fmt.Errorf("%w: %s contains a control character", ErrInvalidRequest, field)
+		}
+	}
+	return nil
+}
+
+func validateLabels(labels map[string]string) error {
+	if len(labels) == 0 {
+		return nil
+	}
+	_, err := normalizeLabels(labels)
+	return err
+}
+
+func leaseView(lease Lease, now time.Time) LeaseView {
+	expired := !lease.ExpiresAt.After(now)
+	remaining := int64(0)
+	if !expired {
+		remaining = int64(lease.ExpiresAt.Sub(now) / time.Second)
+	}
+	return LeaseView{Lease: lease, Valid: !expired, Expired: expired, RemainingSeconds: remaining}
+}

@@ -1,0 +1,80 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package kudu
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+)
+
+var (
+	// ErrNotFound reports a missing table or file.
+	ErrNotFound = errors.New("kudu: not found")
+	// ErrAlreadyInitialized reports an existing lease document.
+	ErrAlreadyInitialized = errors.New("kudu: already initialized")
+	// ErrIncompleteInit reports a lease directory without a live document.
+	ErrIncompleteInit = errors.New("kudu: lease directory exists without a state document")
+	// ErrInvalidResource reports an unusable resource name.
+	ErrInvalidResource = errors.New("kudu: invalid resource")
+	// ErrInvalidRequest reports an unusable request.
+	ErrInvalidRequest = errors.New("kudu: invalid request")
+	// ErrCorruptState reports a document that violates its own invariants.
+	ErrCorruptState = errors.New("kudu: corrupt state")
+	// ErrUnsupportedState reports an unknown document format.
+	ErrUnsupportedState = errors.New("kudu: unsupported state format")
+	// ErrContended reports exhausted compare-and-swap retries.
+	ErrContended = errors.New("kudu: state contended; retry limit reached")
+	// ErrLeaseNotFound reports an unknown lease identifier.
+	ErrLeaseNotFound = errors.New("kudu: lease not found")
+	// ErrLeaseExpired reports a lease that is no longer held.
+	ErrLeaseExpired = errors.New("kudu: lease expired or no longer held")
+	// ErrTokenMismatch reports a holder token that does not match the lease.
+	ErrTokenMismatch = errors.New("kudu: holder token does not match")
+	// ErrNotMounted reports a root that is not a mounted file store.
+	ErrNotMounted = errors.New("kudu: root is not a mounted file store")
+	// ErrHistory reports an unreadable history file.
+	ErrHistory = errors.New("kudu: history error")
+	// ErrDenied classifies a refused acquisition.
+	ErrDenied = errors.New("kudu: resources are held")
+)
+
+// Blocker names one lease that prevents an acquisition.
+type Blocker struct {
+	Resource  string    `json:"resource"`
+	LeaseID   string    `json:"leaseId"`
+	Holder    Holder    `json:"holder"`
+	ExpiresAt time.Time `json:"expiresAt"`
+	Fence     uint64    `json:"fence"`
+}
+
+// DeniedError reports the leases that hold the requested resources.
+type DeniedError struct {
+	Blockers []Blocker
+}
+
+func (e *DeniedError) Error() string {
+	if len(e.Blockers) == 0 {
+		return ErrDenied.Error()
+	}
+	parts := make([]string, 0, len(e.Blockers))
+	for _, b := range e.Blockers {
+		who := b.Holder.Producer
+		if who == "" {
+			who = "unknown producer"
+		}
+		parts = append(parts, fmt.Sprintf("%s held by %s (lease %s, expires %s, fence %d)",
+			b.Resource, who, b.LeaseID, b.ExpiresAt.UTC().Format(time.RFC3339), b.Fence))
+	}
+	sort.Strings(parts)
+	return ErrDenied.Error() + ": " + strings.Join(parts, "; ")
+}
+
+// Unwrap allows errors.Is(err, ErrDenied).
+func (e *DeniedError) Unwrap() error { return ErrDenied }

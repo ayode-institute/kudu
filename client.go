@@ -1,0 +1,1248 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package kudu
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"path"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	leaseDir  = "_leases"
+	statePath = leaseDir + "/@state"
+)
+
+// Options configures a Client. Zero values select defaults.
+type Options struct {
+	// Now supplies the current time. Tests use it to advance past a lease TTL.
+	Now func() time.Time
+	// Rand supplies randomness for lease identifiers and holder tokens.
+	Rand io.Reader
+	// MaxRetries bounds compare-and-swap retries on contention.
+	MaxRetries int
+	// RetryDelay is the base delay between retries.
+	RetryDelay time.Duration
+	// Service and Version are recorded as the writer identity.
+	Service string
+	Version string
+	// Process overrides the observed calling process. Leave zero to observe it.
+	Process Process
+	// OnHistoryError receives a failed history append. The state write is
+	// authoritative; the row remains in the recent window for reconciliation.
+	OnHistoryError func(error)
+}
+
+// Client reads and writes one lease document and its daily history.
+type Client struct {
+	backend Backend
+	opts    Options
+}
+
+// OpenSassaby opens a Client rooted at a mounted Sassaby filesystem.
+func OpenSassaby(root string, opts Options) (*Client, error) {
+	backend, err := newSassabyBackend(root)
+	if err != nil {
+		return nil, err
+	}
+	return New(backend, opts), nil
+}
+
+// New opens a Client over an arbitrary Backend.
+func New(backend Backend, opts Options) *Client {
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.MaxRetries <= 0 {
+		opts.MaxRetries = 20
+	}
+	if opts.RetryDelay <= 0 {
+		opts.RetryDelay = 10 * time.Millisecond
+	}
+	if opts.Service == "" {
+		opts.Service = "kudu"
+	}
+	if opts.Version == "" {
+		opts.Version = Version
+	}
+	return &Client{backend: backend, opts: opts}
+}
+
+// HolderInput is the caller-supplied part of a holder identity. Producer is
+// required; every other field is opaque metadata chosen by the caller.
+type HolderInput struct {
+	Producer string
+	Subject  string
+	Run      string
+	Instance string
+	Labels   map[string]string
+	Process  *Process
+}
+
+// AcquireRequest asks for exclusive access to a resource set.
+type AcquireRequest struct {
+	Resources   []string
+	TTL         time.Duration
+	Holder      HolderInput
+	Purpose     string
+	Labels      map[string]string
+	RequestedAt time.Time
+}
+
+// RenewRequest extends a held lease.
+type RenewRequest struct {
+	LeaseID string
+	Token   string
+	TTL     time.Duration
+}
+
+// RenewResult is the outcome of a renewal.
+type RenewResult struct {
+	Lease        Lease  `json:"lease"`
+	StateVersion string `json:"stateVersion"`
+	HistoryError string `json:"historyError,omitempty"`
+}
+
+// ReleaseRequest ends a held lease.
+type ReleaseRequest struct {
+	LeaseID string
+	Token   string
+}
+
+// ReleaseResult is the outcome of a release.
+type ReleaseResult struct {
+	Lease        Lease     `json:"lease"`
+	ReleasedAt   time.Time `json:"releasedAt"`
+	HoldMillis   int64     `json:"holdMillis"`
+	StateVersion string    `json:"stateVersion"`
+	HistoryError string    `json:"historyError,omitempty"`
+}
+
+// ShrinkRequest drops resources from a held lease.
+type ShrinkRequest struct {
+	LeaseID   string
+	Token     string
+	Resources []string
+}
+
+// ShrinkResult is the outcome of a shrink.
+type ShrinkResult struct {
+	Lease        *Lease `json:"lease,omitempty"`
+	Released     bool   `json:"released"`
+	StateVersion string `json:"stateVersion"`
+	HistoryError string `json:"historyError,omitempty"`
+}
+
+// VerifyRequest asks whether a lease currently holds a resource set.
+type VerifyRequest struct {
+	LeaseID   string
+	Resources []string
+}
+
+// StatusRequest filters the current document.
+type StatusRequest struct {
+	Resources     []string
+	LeaseID       string
+	IncludeRecent bool
+}
+
+// HistoryRequest filters the retained daily history.
+type HistoryRequest struct {
+	Day       time.Time
+	Since     time.Time
+	Until     time.Time
+	Resources []string
+	LeaseID   string
+	Subject   string
+	Limit     int
+}
+
+// DoctorOptions configures a consistency check.
+type DoctorOptions struct {
+	// Fix appends recent transitions that are absent from the daily history.
+	Fix bool
+}
+
+type updateOutcome struct {
+	State      *State
+	Version    string
+	Rows       []Transition
+	HistoryErr error
+}
+
+func (c *Client) now() time.Time { return c.opts.Now().UTC() }
+
+func (c *Client) random() io.Reader {
+	if c.opts.Rand != nil {
+		return c.opts.Rand
+	}
+	return rand.Reader
+}
+
+func (c *Client) process() Process {
+	p := c.opts.Process
+	if p.PID == 0 && p.Host == "" && p.UID == 0 && p.GID == 0 {
+		return currentProcess()
+	}
+	current := currentProcess()
+	if p.Host == "" {
+		p.Host = current.Host
+	}
+	if p.PID == 0 {
+		p.PID = current.PID
+	}
+	if p.UID == 0 {
+		p.UID = current.UID
+	}
+	if p.GID == 0 {
+		p.GID = current.GID
+	}
+	if p.BootID == "" {
+		p.BootID = current.BootID
+	}
+	if p.StartTicks == 0 {
+		p.StartTicks = current.StartTicks
+	}
+	if p.Executable == "" {
+		p.Executable = current.Executable
+	}
+	return p
+}
+
+func (c *Client) writer() Writer {
+	p := c.process()
+	return Writer{
+		Service:    c.opts.Service,
+		Version:    c.opts.Version,
+		Host:       p.Host,
+		PID:        p.PID,
+		UID:        p.UID,
+		GID:        p.GID,
+		BootID:     p.BootID,
+		StartTicks: p.StartTicks,
+	}
+}
+
+func (c *Client) newID(prefix string, n int) string {
+	b := make([]byte, n)
+	if _, err := io.ReadFull(c.random(), b); err != nil {
+		panic("kudu: random source failed: " + err.Error())
+	}
+	return prefix + "_" + hex.EncodeToString(b)
+}
+
+func (c *Client) newToken() string {
+	b := make([]byte, 32)
+	if _, err := io.ReadFull(c.random(), b); err != nil {
+		panic("kudu: random source failed: " + err.Error())
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func hashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func tokenMatches(hash, token string) bool {
+	if hash == "" || token == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(hash), []byte(hashToken(token))) == 1
+}
+
+func (c *Client) load() (*State, string, error) {
+	data, version, err := c.backend.ReadTable(statePath)
+	if err != nil {
+		return nil, "", err
+	}
+	st, err := decodeState(data)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := validateState(st, c.now()); err != nil {
+		return nil, "", err
+	}
+	return st, version, nil
+}
+
+func (c *Client) update(ctx context.Context, mutate func(*State, string, time.Time) ([]Transition, error)) (updateOutcome, error) {
+	var last error
+	for attempt := 0; attempt <= c.opts.MaxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return updateOutcome{}, err
+		}
+		if attempt > 0 {
+			delay := c.opts.RetryDelay * time.Duration(attempt)
+			if delay > 250*time.Millisecond {
+				delay = 250 * time.Millisecond
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return updateOutcome{}, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		st, version, err := c.load()
+		if err != nil {
+			return updateOutcome{}, err
+		}
+		now := c.now()
+		st.WriteID = c.newID("w", 8)
+		rows, mutateErr := mutate(st, version, now)
+		if len(rows) == 0 {
+			if mutateErr != nil {
+				return updateOutcome{}, mutateErr
+			}
+			return updateOutcome{State: st, Version: version}, nil
+		}
+		st.WrittenAt = now
+		st.Writer = c.writer()
+		data, err := encodeState(st)
+		if err != nil {
+			return updateOutcome{}, err
+		}
+		newVersion, casErr := c.backend.CAS(statePath, version, data)
+		if casErr != nil {
+			if errors.Is(casErr, ErrStale) {
+				last = casErr
+				continue
+			}
+			current, currentVersion, readErr := c.load()
+			if readErr == nil && current.WriteID == st.WriteID {
+				newVersion = currentVersion
+				casErr = nil
+			}
+		}
+		if casErr != nil {
+			return updateOutcome{}, casErr
+		}
+		for i := range rows {
+			rows[i].StateRef.ToVersion = newVersion
+		}
+		for i := range st.Recent {
+			if st.Recent[i].StateRef.WriteID == st.WriteID {
+				st.Recent[i].StateRef.ToVersion = newVersion
+			}
+		}
+		historyErr := c.appendTransitions(rows)
+		if historyErr != nil && c.opts.OnHistoryError != nil {
+			c.opts.OnHistoryError(historyErr)
+		}
+		outcome := updateOutcome{State: st, Version: newVersion, Rows: rows, HistoryErr: historyErr}
+		if mutateErr != nil {
+			return outcome, mutateErr
+		}
+		return outcome, nil
+	}
+	if last == nil {
+		last = ErrStale
+	}
+	return updateOutcome{}, fmt.Errorf("%w: %v", ErrContended, last)
+}
+
+// Init creates the lease directory and a genesis document. It refuses to
+// overwrite an existing document.
+func (c *Client) Init(ctx context.Context) (State, error) {
+	if err := ctx.Err(); err != nil {
+		return State{}, err
+	}
+	if err := c.backend.Mkdir(leaseDir); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			_, _, readErr := c.backend.ReadTable(statePath)
+			switch {
+			case readErr == nil:
+				return State{}, ErrAlreadyInitialized
+			case errors.Is(readErr, ErrNotFound):
+				return State{}, ErrIncompleteInit
+			default:
+				return State{}, readErr
+			}
+		}
+		return State{}, err
+	}
+	now := c.now()
+	st := &State{
+		Format:    StateFormat,
+		WriteID:   c.newID("w", 8),
+		WrittenAt: now,
+		Writer:    c.writer(),
+		Policy:    defaultPolicy(),
+		Fences:    map[string]uint64{},
+		Leases:    []Lease{},
+		Recent:    []Transition{},
+		History:   HistoryPolicy{},
+	}
+	addTransition(st, "", Transition{
+		TS: now,
+		Op: "genesis",
+		By: &By{Producer: "kudu-init", Process: c.process()},
+	})
+	data, err := encodeState(st)
+	if err != nil {
+		return State{}, err
+	}
+	version, err := c.backend.Create(statePath, data)
+	if err != nil {
+		return State{}, err
+	}
+	st.Recent[0].StateRef.ToVersion = version
+	if err := c.appendTransitions([]Transition{st.Recent[0]}); err != nil {
+		if c.opts.OnHistoryError != nil {
+			c.opts.OnHistoryError(err)
+		}
+	}
+	return *st, nil
+}
+
+// Acquire grants a lease over the whole resource set, or reports the leases
+// that block it. Expired leases are evicted in the same commit.
+func (c *Client) Acquire(ctx context.Context, req AcquireRequest) (Grant, error) {
+	resources, err := NormalizeResources(req.Resources)
+	if err != nil {
+		return Grant{}, err
+	}
+	if req.TTL < 0 {
+		return Grant{}, fmt.Errorf("%w: ttl must not be negative", ErrInvalidRequest)
+	}
+	holder, err := c.buildHolder(req.Holder)
+	if err != nil {
+		return Grant{}, err
+	}
+	if err := validateText("purpose", req.Purpose, MaxPurposeBytes); err != nil {
+		return Grant{}, err
+	}
+	labels, err := normalizeLabels(req.Labels)
+	if err != nil {
+		return Grant{}, err
+	}
+	if labels == nil {
+		labels = holder.Labels
+	}
+	ttlSeconds := 0
+	if req.TTL != 0 {
+		ttlSeconds, err = leaseTTLSeconds(req.TTL)
+		if err != nil {
+			return Grant{}, err
+		}
+	}
+	var grant *Grant
+	outcome, err := c.update(ctx, func(st *State, from string, now time.Time) ([]Transition, error) {
+		seconds := ttlSeconds
+		if seconds == 0 {
+			seconds = DefaultTTLSeconds
+		}
+		if err := st.Policy.checkTTL(seconds); err != nil {
+			return nil, err
+		}
+		rows := c.evictExpired(st, from, now, holder)
+		if blockers := blockersFor(st, resources, now); len(blockers) > 0 {
+			return rows, &DeniedError{Blockers: blockers}
+		}
+		requestedAt := req.RequestedAt
+		if requestedAt.IsZero() {
+			requestedAt = now
+		} else {
+			requestedAt = requestedAt.UTC()
+		}
+		waited := now.Sub(requestedAt).Milliseconds()
+		if waited < 0 {
+			waited = 0
+		}
+		if st.Fences == nil {
+			st.Fences = map[string]uint64{}
+		}
+		fences := make(map[string]uint64, len(resources))
+		grants := make([]ResourceGrant, 0, len(resources))
+		for _, resource := range resources {
+			st.Fences[resource]++
+			fences[resource] = st.Fences[resource]
+			grants = append(grants, ResourceGrant{Resource: resource, GrantedAt: now, Fence: st.Fences[resource]})
+		}
+		token := c.newToken()
+		lease := Lease{
+			ID:           c.newID("lse", 16),
+			TokenHash:    hashToken(token),
+			Resources:    grants,
+			Status:       "held",
+			Holder:       holder,
+			Purpose:      req.Purpose,
+			Labels:       labels,
+			RequestedAt:  requestedAt,
+			AcquiredAt:   now,
+			RenewedAt:    now,
+			ExpiresAt:    now.Add(time.Duration(seconds) * time.Second),
+			TTLSeconds:   seconds,
+			RenewalCount: 0,
+		}
+		st.Leases = append(st.Leases, lease)
+		row := Transition{
+			TS:        now,
+			Op:        "acquire",
+			LeaseID:   lease.ID,
+			Resources: resources,
+			Holder:    &lease.Holder,
+			Purpose:   lease.Purpose,
+			Labels:    lease.Labels,
+			Timing: Timing{
+				RequestedAt:  requestedAt,
+				AcquiredAt:   now,
+				ExpiresAt:    lease.ExpiresAt,
+				TTLSeconds:   seconds,
+				WaitedMillis: waited,
+			},
+			Fence: fences,
+		}
+		rows = append(rows, addTransition(st, from, row))
+		grant = &Grant{Lease: lease, Token: token}
+		return rows, nil
+	})
+	if err != nil {
+		return Grant{}, err
+	}
+	if grant == nil {
+		return Grant{}, fmt.Errorf("%w: acquisition produced no grant", ErrContended)
+	}
+	if lease := outcome.State.lease(grant.Lease.ID); lease != nil {
+		grant.Lease = *lease
+	}
+	grant.StateVersion = outcome.Version
+	if outcome.HistoryErr != nil {
+		grant.HistoryError = outcome.HistoryErr.Error()
+	}
+	return *grant, nil
+}
+
+// Renew extends a lease that the token proves the caller holds.
+func (c *Client) Renew(ctx context.Context, req RenewRequest) (RenewResult, error) {
+	if strings.TrimSpace(req.LeaseID) == "" || req.Token == "" {
+		return RenewResult{}, fmt.Errorf("%w: lease id and token are required", ErrInvalidRequest)
+	}
+	if req.TTL < 0 {
+		return RenewResult{}, fmt.Errorf("%w: ttl must not be negative", ErrInvalidRequest)
+	}
+	outcome, err := c.update(ctx, func(st *State, from string, now time.Time) ([]Transition, error) {
+		lease := st.lease(req.LeaseID)
+		if lease == nil {
+			return nil, ErrLeaseNotFound
+		}
+		if !tokenMatches(lease.TokenHash, req.Token) {
+			return nil, ErrTokenMismatch
+		}
+		if !lease.ExpiresAt.After(now) {
+			return nil, ErrLeaseExpired
+		}
+		seconds := lease.TTLSeconds
+		if req.TTL > 0 {
+			var err error
+			seconds, err = leaseTTLSeconds(req.TTL)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := st.Policy.checkTTL(seconds); err != nil {
+			return nil, err
+		}
+		lease.RenewedAt = now
+		lease.TTLSeconds = seconds
+		lease.ExpiresAt = now.Add(time.Duration(seconds) * time.Second)
+		lease.RenewalCount++
+		row := Transition{
+			TS:        now,
+			Op:        "renew",
+			LeaseID:   lease.ID,
+			Resources: resourceNames(lease.Resources),
+			Holder:    &lease.Holder,
+			Purpose:   lease.Purpose,
+			Labels:    lease.Labels,
+			Timing: Timing{
+				AcquiredAt: lease.AcquiredAt,
+				RenewedAt:  lease.RenewedAt,
+				ExpiresAt:  lease.ExpiresAt,
+				TTLSeconds: seconds,
+			},
+			Fence: fencesFor(lease.Resources),
+		}
+		return []Transition{addTransition(st, from, row)}, nil
+	})
+	if err != nil {
+		return RenewResult{}, err
+	}
+	result := RenewResult{StateVersion: outcome.Version}
+	if lease := outcome.State.lease(req.LeaseID); lease != nil {
+		result.Lease = *lease
+	}
+	if outcome.HistoryErr != nil {
+		result.HistoryError = outcome.HistoryErr.Error()
+	}
+	return result, nil
+}
+
+// Release ends a lease that the token proves the caller holds.
+func (c *Client) Release(ctx context.Context, req ReleaseRequest) (ReleaseResult, error) {
+	if strings.TrimSpace(req.LeaseID) == "" || req.Token == "" {
+		return ReleaseResult{}, fmt.Errorf("%w: lease id and token are required", ErrInvalidRequest)
+	}
+	var released *Lease
+	outcome, err := c.update(ctx, func(st *State, from string, now time.Time) ([]Transition, error) {
+		lease := st.lease(req.LeaseID)
+		if lease == nil {
+			return nil, ErrLeaseNotFound
+		}
+		if !tokenMatches(lease.TokenHash, req.Token) {
+			return nil, ErrTokenMismatch
+		}
+		if !lease.ExpiresAt.After(now) {
+			return nil, ErrLeaseExpired
+		}
+		removed := st.removeLease(req.LeaseID)
+		if removed == nil {
+			return nil, ErrLeaseNotFound
+		}
+		released = removed
+		hold := elapsedMillis(now, removed.AcquiredAt)
+		row := Transition{
+			TS:        now,
+			Op:        "release",
+			LeaseID:   removed.ID,
+			Resources: resourceNames(removed.Resources),
+			Holder:    &removed.Holder,
+			Purpose:   removed.Purpose,
+			Labels:    removed.Labels,
+			Timing: Timing{
+				AcquiredAt: removed.AcquiredAt,
+				ExpiresAt:  removed.ExpiresAt,
+				ReleasedAt: now,
+				TTLSeconds: removed.TTLSeconds,
+				HoldMillis: hold,
+			},
+			Fence: fencesFor(removed.Resources),
+		}
+		return []Transition{addTransition(st, from, row)}, nil
+	})
+	if err != nil {
+		return ReleaseResult{}, err
+	}
+	result := ReleaseResult{StateVersion: outcome.Version}
+	if released != nil {
+		result.Lease = *released
+	}
+	if len(outcome.Rows) > 0 {
+		row := outcome.Rows[len(outcome.Rows)-1]
+		result.ReleasedAt = row.Timing.ReleasedAt
+		result.HoldMillis = row.Timing.HoldMillis
+	}
+	if outcome.HistoryErr != nil {
+		result.HistoryError = outcome.HistoryErr.Error()
+	}
+	return result, nil
+}
+
+// Shrink drops the named resources from a lease. Dropping the last resource
+// ends the lease.
+func (c *Client) Shrink(ctx context.Context, req ShrinkRequest) (ShrinkResult, error) {
+	if strings.TrimSpace(req.LeaseID) == "" || req.Token == "" {
+		return ShrinkResult{}, fmt.Errorf("%w: lease id and token are required", ErrInvalidRequest)
+	}
+	drop, err := NormalizeResources(req.Resources)
+	if err != nil {
+		return ShrinkResult{}, err
+	}
+	outcome, err := c.update(ctx, func(st *State, from string, now time.Time) ([]Transition, error) {
+		lease := st.lease(req.LeaseID)
+		if lease == nil {
+			return nil, ErrLeaseNotFound
+		}
+		if !tokenMatches(lease.TokenHash, req.Token) {
+			return nil, ErrTokenMismatch
+		}
+		if !lease.ExpiresAt.After(now) {
+			return nil, ErrLeaseExpired
+		}
+		held := make(map[string]bool, len(lease.Resources))
+		for _, grant := range lease.Resources {
+			held[grant.Resource] = true
+		}
+		for _, resource := range drop {
+			if !held[resource] {
+				return nil, fmt.Errorf("%w: resource %q is not held by %s", ErrInvalidRequest, resource, lease.ID)
+			}
+		}
+		dropped := make(map[string]bool, len(drop))
+		for _, resource := range drop {
+			dropped[resource] = true
+		}
+		keep := make([]ResourceGrant, 0, len(lease.Resources))
+		for _, grant := range lease.Resources {
+			if !dropped[grant.Resource] {
+				keep = append(keep, grant)
+			}
+		}
+		fences := fencesFor(lease.Resources)
+		if len(keep) == 0 {
+			removed := *lease
+			hold := elapsedMillis(now, removed.AcquiredAt)
+			st.removeLease(removed.ID)
+			row := Transition{
+				TS:        now,
+				Op:        "release",
+				LeaseID:   removed.ID,
+				Resources: drop,
+				Holder:    &removed.Holder,
+				Purpose:   removed.Purpose,
+				Labels:    removed.Labels,
+				Timing: Timing{
+					AcquiredAt: removed.AcquiredAt,
+					ExpiresAt:  removed.ExpiresAt,
+					ReleasedAt: now,
+					TTLSeconds: removed.TTLSeconds,
+					HoldMillis: hold,
+				},
+				Fence: fences,
+			}
+			return []Transition{addTransition(st, from, row)}, nil
+		}
+		lease.Resources = keep
+		row := Transition{
+			TS:        now,
+			Op:        "shrink",
+			LeaseID:   lease.ID,
+			Resources: drop,
+			Remaining: resourceNames(keep),
+			Holder:    &lease.Holder,
+			Purpose:   lease.Purpose,
+			Labels:    lease.Labels,
+			Timing: Timing{
+				RenewedAt:  lease.RenewedAt,
+				ExpiresAt:  lease.ExpiresAt,
+				ReleasedAt: now,
+				TTLSeconds: lease.TTLSeconds,
+			},
+			Fence: fences,
+		}
+		return []Transition{addTransition(st, from, row)}, nil
+	})
+	if err != nil {
+		return ShrinkResult{}, err
+	}
+	result := ShrinkResult{StateVersion: outcome.Version}
+	if lease := outcome.State.lease(req.LeaseID); lease != nil {
+		copied := *lease
+		result.Lease = &copied
+	} else {
+		result.Released = true
+	}
+	if outcome.HistoryErr != nil {
+		result.HistoryError = outcome.HistoryErr.Error()
+	}
+	return result, nil
+}
+
+// Verify reports whether a lease currently holds the requested resources. A
+// negative result is returned with Verified false and no error.
+func (c *Client) Verify(ctx context.Context, req VerifyRequest) (VerifyResult, error) {
+	if err := ctx.Err(); err != nil {
+		return VerifyResult{}, err
+	}
+	if strings.TrimSpace(req.LeaseID) == "" {
+		return VerifyResult{}, fmt.Errorf("%w: lease id is required", ErrInvalidRequest)
+	}
+	var resources []string
+	if len(req.Resources) > 0 {
+		var err error
+		resources, err = NormalizeResources(req.Resources)
+		if err != nil {
+			return VerifyResult{}, err
+		}
+	}
+	st, _, err := c.load()
+	if err != nil {
+		return VerifyResult{}, err
+	}
+	now := c.now()
+	result := VerifyResult{LeaseID: req.LeaseID, CheckedAt: now, StateSeq: st.Seq}
+	lease := st.lease(req.LeaseID)
+	if lease == nil {
+		result.Reason = "lease not found"
+		return result, nil
+	}
+	view := leaseView(*lease, now)
+	result.Lease = &view
+	if view.Expired {
+		result.Reason = "lease expired"
+		return result, nil
+	}
+	for _, resource := range resources {
+		if !hasResource(lease.Resources, resource) {
+			result.Reason = fmt.Sprintf("lease does not hold resource %q", resource)
+			return result, nil
+		}
+	}
+	result.Verified = true
+	return result, nil
+}
+
+// Status returns the current document, optionally filtered.
+func (c *Client) Status(ctx context.Context, req StatusRequest) (Status, error) {
+	if err := ctx.Err(); err != nil {
+		return Status{}, err
+	}
+	st, _, err := c.load()
+	if err != nil {
+		return Status{}, err
+	}
+	now := c.now()
+	var resources map[string]bool
+	if len(req.Resources) > 0 {
+		normalized, err := NormalizeResources(req.Resources)
+		if err != nil {
+			return Status{}, err
+		}
+		resources = make(map[string]bool, len(normalized))
+		for _, resource := range normalized {
+			resources[resource] = true
+		}
+	}
+	views := make([]LeaseView, 0, len(st.Leases))
+	for _, lease := range st.Leases {
+		if req.LeaseID != "" && lease.ID != req.LeaseID {
+			continue
+		}
+		if resources != nil {
+			match := false
+			for _, grant := range lease.Resources {
+				if resources[grant.Resource] {
+					match = true
+					break
+				}
+			}
+			if !match {
+				continue
+			}
+		}
+		views = append(views, leaseView(lease, now))
+	}
+	sort.Slice(views, func(i, j int) bool {
+		if !views[i].AcquiredAt.Equal(views[j].AcquiredAt) {
+			return views[i].AcquiredAt.Before(views[j].AcquiredAt)
+		}
+		return views[i].ID < views[j].ID
+	})
+	status := Status{
+		Format:    st.Format,
+		Seq:       st.Seq,
+		WriteID:   st.WriteID,
+		WrittenAt: st.WrittenAt,
+		Policy:    st.Policy,
+		History:   st.History,
+		Leases:    views,
+	}
+	if req.IncludeRecent {
+		status.Recent = st.Recent
+	}
+	return status, nil
+}
+
+// History returns transitions in the requested day range, merged with the
+// live document's recent window.
+func (c *Client) History(ctx context.Context, req HistoryRequest) ([]Transition, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	st, _, err := c.load()
+	if err != nil {
+		return nil, err
+	}
+	today := utcDay(c.now())
+	from, to := today, today
+	switch {
+	case !req.Day.IsZero():
+		from, to = utcDay(req.Day), utcDay(req.Day)
+	case !req.Since.IsZero() || !req.Until.IsZero():
+		if !req.Since.IsZero() {
+			from = utcDay(req.Since)
+		}
+		if !req.Until.IsZero() {
+			to = utcDay(req.Until)
+		} else {
+			to = today
+		}
+		if req.Since.IsZero() {
+			from = to
+		}
+	}
+	if to.Before(from) {
+		return nil, fmt.Errorf("%w: history range ends before it starts", ErrInvalidRequest)
+	}
+	rows, _, findings, err := c.readHistoryRange(from, to)
+	if err != nil {
+		return nil, err
+	}
+	var recent []Transition
+	for _, row := range st.Recent {
+		day := utcDay(row.TS)
+		if !day.Before(from) && !day.After(to) {
+			recent = append(recent, row)
+		}
+	}
+	merged := mergeTransitions(rows, recent)
+	var resources map[string]bool
+	if len(req.Resources) > 0 {
+		normalized, err := NormalizeResources(req.Resources)
+		if err != nil {
+			return nil, err
+		}
+		resources = make(map[string]bool, len(normalized))
+		for _, resource := range normalized {
+			resources[resource] = true
+		}
+	}
+	filtered := make([]Transition, 0, len(merged))
+	for _, row := range merged {
+		if resources != nil {
+			match := false
+			for resource := range resources {
+				if transitionHolds(row, resource) {
+					match = true
+					break
+				}
+			}
+			if !match {
+				continue
+			}
+		}
+		if req.LeaseID != "" && row.LeaseID != req.LeaseID {
+			continue
+		}
+		if req.Subject != "" {
+			matched := false
+			if row.Holder != nil && row.Holder.Subject == req.Subject {
+				matched = true
+			}
+			if row.By != nil && row.By.Subject == req.Subject {
+				matched = true
+			}
+			if !matched {
+				continue
+			}
+		}
+		filtered = append(filtered, row)
+	}
+	if req.Limit > 0 && len(filtered) > req.Limit {
+		filtered = filtered[len(filtered)-req.Limit:]
+	}
+	if len(findings) > 0 {
+		return filtered, fmt.Errorf("%w: %s", ErrHistory, strings.Join(findings, "; "))
+	}
+	return filtered, nil
+}
+
+// Explain returns one lease's current view and every retained transition that
+// names it.
+func (c *Client) Explain(ctx context.Context, leaseID string) (Explanation, error) {
+	if err := ctx.Err(); err != nil {
+		return Explanation{}, err
+	}
+	if strings.TrimSpace(leaseID) == "" {
+		return Explanation{}, fmt.Errorf("%w: lease id is required", ErrInvalidRequest)
+	}
+	st, _, err := c.load()
+	if err != nil {
+		return Explanation{}, err
+	}
+	now := c.now()
+	exp := Explanation{LeaseID: leaseID}
+	if lease := st.lease(leaseID); lease != nil {
+		view := leaseView(*lease, now)
+		exp.Lease = &view
+	}
+	rows, _, findings, err := c.readAllHistory()
+	if err != nil {
+		return Explanation{}, err
+	}
+	matched := make([]Transition, 0)
+	for _, row := range rows {
+		if row.LeaseID == leaseID {
+			matched = append(matched, row)
+		}
+	}
+	for _, row := range st.Recent {
+		if row.LeaseID == leaseID {
+			matched = append(matched, row)
+		}
+	}
+	exp.Transitions = mergeTransitions(matched, nil)
+	if exp.Lease == nil && len(exp.Transitions) == 0 {
+		return Explanation{}, ErrLeaseNotFound
+	}
+	if len(findings) > 0 {
+		return exp, fmt.Errorf("%w: %s", ErrHistory, strings.Join(findings, "; "))
+	}
+	return exp, nil
+}
+
+// Doctor checks the live document against the daily history.
+func (c *Client) Doctor(ctx context.Context, req DoctorOptions) (DoctorReport, error) {
+	if err := ctx.Err(); err != nil {
+		return DoctorReport{}, err
+	}
+	report := DoctorReport{}
+	st, _, err := c.load()
+	if err != nil {
+		report.Findings = append(report.Findings, err.Error())
+		return report, nil
+	}
+	now := c.now()
+	report.StateSeq = st.Seq
+	report.Leases = len(st.Leases)
+	for _, lease := range st.Leases {
+		if !lease.ExpiresAt.After(now) {
+			report.Expired++
+		}
+	}
+	rows, files, findings, histErr := c.readAllHistory()
+	if histErr != nil {
+		report.Findings = append(report.Findings, histErr.Error())
+	}
+	report.Findings = append(report.Findings, findings...)
+	report.History = files
+	seqs := make(map[uint64]bool, len(rows))
+	for _, row := range rows {
+		if seqs[row.Seq] {
+			report.Findings = append(report.Findings, fmt.Sprintf("history repeats sequence %d", row.Seq))
+			continue
+		}
+		seqs[row.Seq] = true
+	}
+	missing := make([]uint64, 0)
+	for _, row := range st.Recent {
+		if seqs[row.Seq] {
+			continue
+		}
+		if req.Fix {
+			data, marshalErr := json.Marshal(row)
+			if marshalErr != nil {
+				report.Findings = append(report.Findings, fmt.Sprintf("sequence %d: %v", row.Seq, marshalErr))
+				continue
+			}
+			if appendErr := c.backend.AppendRow(path.Join(leaseDir, historyName(row.TS)), data); appendErr != nil {
+				report.Findings = append(report.Findings, fmt.Sprintf("sequence %d: %v", row.Seq, appendErr))
+				continue
+			}
+			seqs[row.Seq] = true
+			report.Fixed++
+			continue
+		}
+		missing = append(missing, row.Seq)
+	}
+	sort.Slice(missing, func(i, j int) bool { return missing[i] < missing[j] })
+	report.Missing = missing
+	ordered := make([]uint64, 0, len(seqs))
+	for seq := range seqs {
+		ordered = append(ordered, seq)
+	}
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
+	for i := 1; i < len(ordered); i++ {
+		if ordered[i] != ordered[i-1]+1 {
+			report.Findings = append(report.Findings, fmt.Sprintf("history gap between sequence %d and %d", ordered[i-1], ordered[i]))
+		}
+	}
+	if len(ordered) > 0 && ordered[len(ordered)-1] > st.Seq {
+		report.Findings = append(report.Findings, fmt.Sprintf("history sequence %d is ahead of the state sequence %d", ordered[len(ordered)-1], st.Seq))
+	}
+	if len(ordered) > 0 && ordered[len(ordered)-1] < st.Seq && len(report.Missing) == 0 && report.Fixed == 0 {
+		report.Findings = append(report.Findings, fmt.Sprintf("history ends at sequence %d before the state sequence %d", ordered[len(ordered)-1], st.Seq))
+	}
+	names, listErr := c.backend.List(leaseDir)
+	if listErr != nil {
+		report.Findings = append(report.Findings, listErr.Error())
+	}
+	for _, name := range names {
+		if name == "@state" {
+			continue
+		}
+		if _, ok := parseHistoryName(name); !ok {
+			report.Findings = append(report.Findings, fmt.Sprintf("unexpected entry %q in %s", name, leaseDir))
+		}
+	}
+	report.OK = len(report.Findings) == 0 && len(report.Missing) == 0
+	return report, nil
+}
+
+func (c *Client) buildHolder(in HolderInput) (Holder, error) {
+	p := c.process()
+	if in.Process != nil {
+		supplied := *in.Process
+		current := c.process()
+		if supplied.Host == "" {
+			supplied.Host = current.Host
+		}
+		if supplied.PID == 0 {
+			supplied.PID = current.PID
+		}
+		if supplied.UID == 0 {
+			supplied.UID = current.UID
+		}
+		if supplied.GID == 0 {
+			supplied.GID = current.GID
+		}
+		if supplied.BootID == "" {
+			supplied.BootID = current.BootID
+		}
+		if supplied.StartTicks == 0 {
+			supplied.StartTicks = current.StartTicks
+		}
+		if supplied.Executable == "" {
+			supplied.Executable = current.Executable
+		}
+		p = supplied
+	}
+	labels, err := normalizeLabels(in.Labels)
+	if err != nil {
+		return Holder{}, err
+	}
+	holder := Holder{
+		Producer: strings.TrimSpace(in.Producer),
+		Subject:  strings.TrimSpace(in.Subject),
+		Run:      strings.TrimSpace(in.Run),
+		Instance: strings.TrimSpace(in.Instance),
+		Labels:   labels,
+		Process:  p,
+	}
+	if holder.Producer == "" {
+		return Holder{}, fmt.Errorf("%w: producer is required", ErrInvalidRequest)
+	}
+	for field, value := range map[string]string{
+		"producer": holder.Producer,
+		"subject":  holder.Subject,
+		"run":      holder.Run,
+		"instance": holder.Instance,
+	} {
+		if err := validateText(field, value, MaxIdentityBytes); err != nil {
+			return Holder{}, err
+		}
+	}
+	if err := validProcess(p); err != nil {
+		return Holder{}, err
+	}
+	return holder, nil
+}
+
+func (c *Client) evictExpired(st *State, from string, now time.Time, detector Holder) []Transition {
+	var rows []Transition
+	kept := st.Leases[:0]
+	for _, lease := range st.Leases {
+		if lease.ExpiresAt.After(now) {
+			kept = append(kept, lease)
+			continue
+		}
+		holder := lease.Holder
+		row := Transition{
+			TS:        now,
+			Op:        "expire",
+			LeaseID:   lease.ID,
+			Resources: resourceNames(lease.Resources),
+			Holder:    &holder,
+			Purpose:   lease.Purpose,
+			Labels:    lease.Labels,
+			Timing: Timing{
+				AcquiredAt: lease.AcquiredAt,
+				RenewedAt:  lease.RenewedAt,
+				ExpiresAt:  lease.ExpiresAt,
+				ReleasedAt: now,
+				TTLSeconds: lease.TTLSeconds,
+				HoldMillis: elapsedMillis(now, lease.AcquiredAt),
+			},
+			By: &By{
+				Producer: detector.Producer,
+				Subject:  detector.Subject,
+				Process:  detector.Process,
+			},
+		}
+		rows = append(rows, addTransition(st, from, row))
+	}
+	st.Leases = kept
+	return rows
+}
+
+func blockersFor(st *State, resources []string, now time.Time) []Blocker {
+	var blockers []Blocker
+	seen := make(map[string]bool)
+	for _, resource := range resources {
+		active := 0
+		for _, lease := range st.Leases {
+			if !lease.ExpiresAt.After(now) {
+				continue
+			}
+			grant, ok := grantFor(lease, resource)
+			if !ok {
+				continue
+			}
+			active++
+			if active >= st.Policy.capacity(resource) && !seen[lease.ID] {
+				seen[lease.ID] = true
+				blockers = append(blockers, Blocker{
+					Resource:  resource,
+					LeaseID:   lease.ID,
+					Holder:    lease.Holder,
+					ExpiresAt: lease.ExpiresAt,
+					Fence:     grant.Fence,
+				})
+			}
+		}
+	}
+	return blockers
+}
+
+func grantFor(lease Lease, resource string) (ResourceGrant, bool) {
+	for _, grant := range lease.Resources {
+		if grant.Resource == resource {
+			return grant, true
+		}
+	}
+	return ResourceGrant{}, false
+}
+
+func fencesFor(grants []ResourceGrant) map[string]uint64 {
+	fences := make(map[string]uint64, len(grants))
+	for _, grant := range grants {
+		fences[grant.Resource] = grant.Fence
+	}
+	return fences
+}
+
+func leaseTTLSeconds(ttl time.Duration) (int, error) {
+	if ttl <= 0 {
+		return 0, fmt.Errorf("%w: ttl must be positive", ErrInvalidRequest)
+	}
+	seconds := int(ttl / time.Second)
+	if ttl%time.Second != 0 {
+		seconds++
+	}
+	return seconds, nil
+}
+
+func elapsedMillis(end, start time.Time) int64 {
+	if end.Before(start) {
+		return 0
+	}
+	return end.Sub(start).Milliseconds()
+}

@@ -1,0 +1,3 @@
+Third-party components retain their own licenses. The Kudu MIT grant does not replace these notices.
+
+Kudu depends only on the Go standard library. No third-party source is included in this distribution.
