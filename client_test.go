@@ -313,3 +313,104 @@ func TestStartTicks(t *testing.T) {
 		t.Fatalf("ticks = %d, want 123456", ticks)
 	}
 }
+
+// The id is a bearer capability: the store mints it inside the acquiring
+// transaction, orders it by the document sequence, and never accepts one.
+func TestLeaseIDIsMintedByTheStore(t *testing.T) {
+	client, _, _ := testClient(t)
+	mustInit(t, client)
+	first := acquire(t, client, "worker-1", "alpha")
+	if !strings.HasPrefix(first.Lease.ID, "lse_") || strings.Count(first.Lease.ID, "_") < 2 {
+		t.Fatalf("id = %q, want lse_<seq>_<random>", first.Lease.ID)
+	}
+	if first.Token == "" {
+		t.Fatal("acquisition returned no token")
+	}
+	second := acquire(t, client, "worker-2", "bravo")
+	if second.Lease.ID == first.Lease.ID {
+		t.Fatal("two acquisitions were given the same id")
+	}
+}
+
+// A listing anyone can read must not enumerate ids; a holder sees its own, an
+// explicit operator listing sees all, and asking by id keeps that id.
+func TestStatusHidesForeignLeaseIDs(t *testing.T) {
+	client, _, _ := testClient(t)
+	mustInit(t, client)
+	worker := acquire(t, client, "worker-1", "alpha")
+	other := acquire(t, client, "worker-2", "bravo")
+
+	status, err := client.Status(context.Background(), StatusRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lease := range status.Leases {
+		if lease.ID != "" {
+			t.Fatalf("a foreign id leaked: %q", lease.ID)
+		}
+		if lease.TokenHash != "" {
+			t.Fatal("a token hash leaked")
+		}
+	}
+
+	own, err := client.Status(context.Background(), StatusRequest{Holder: &HolderMatch{Producer: "worker-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, lease := range own.Leases {
+		if lease.ID == worker.Lease.ID {
+			found = true
+		}
+		if lease.ID == other.Lease.ID {
+			t.Fatal("another holder's id leaked through a holder listing")
+		}
+	}
+	if !found {
+		t.Fatal("the holder could not see its own id")
+	}
+
+	all, err := client.Status(context.Background(), StatusRequest{IncludeIDs: true})
+	if err != nil || len(all.Leases) != 2 {
+		t.Fatalf("operator listing = %d leases, %v", len(all.Leases), err)
+	}
+	for _, lease := range all.Leases {
+		if lease.ID == "" {
+			t.Fatal("IncludeIDs still redacted an id")
+		}
+	}
+
+	one, err := client.Status(context.Background(), StatusRequest{LeaseID: worker.Lease.ID})
+	if err != nil || len(one.Leases) != 1 || one.Leases[0].ID != worker.Lease.ID {
+		t.Fatalf("by-id listing = %+v, %v", one, err)
+	}
+}
+
+// Get returns the whole node a caller already has the id for, without the token
+// hash, and never enumerates.
+func TestGetReturnsTheWholeNode(t *testing.T) {
+	client, _, _ := testClient(t)
+	mustInit(t, client)
+	grant := acquire(t, client, "worker-1", "alpha", "bravo")
+
+	view, err := client.Get(context.Background(), grant.Lease.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.ID != grant.Lease.ID || len(view.Resources) != 2 || view.Holder.Producer != "worker-1" {
+		t.Fatalf("node = %+v", view)
+	}
+	if view.Resources[0].Fence == 0 {
+		t.Fatal("node carried no fence")
+	}
+	if view.TokenHash != "" {
+		t.Fatal("the token hash leaked through Get")
+	}
+	if !view.Valid || view.RemainingSeconds <= 0 {
+		t.Fatalf("validity = %v, remaining %d", view.Valid, view.RemainingSeconds)
+	}
+
+	if _, err := client.Get(context.Background(), "lse_missing"); !errors.Is(err, ErrLeaseNotFound) {
+		t.Fatalf("missing lease = %v, want ErrLeaseNotFound", err)
+	}
+}

@@ -160,6 +160,33 @@ type StatusRequest struct {
 	Resources     []string
 	LeaseID       string
 	IncludeRecent bool
+	// IncludeIDs returns every matching lease id. Off by default: an id is a
+	// bearer capability handed out at creation, so a listing anyone can read
+	// must not enumerate them.
+	IncludeIDs bool
+	// Holder, when set, always carries the ids of that holder's own leases, so a
+	// holder can find and manage the leases it created without IncludeIDs.
+	Holder *HolderMatch
+}
+
+// HolderMatch selects leases by holder identity. Run is optional; an empty Run
+// matches every run of the producer.
+type HolderMatch struct {
+	Producer string
+	Run      string
+}
+
+func (m *HolderMatch) matches(holder Holder) bool {
+	if m == nil {
+		return false
+	}
+	if m.Producer != "" && holder.Producer != m.Producer {
+		return false
+	}
+	if m.Run != "" && holder.Run != m.Run {
+		return false
+	}
+	return m.Producer != "" || m.Run != ""
 }
 
 // HistoryRequest filters the retained daily history.
@@ -239,12 +266,36 @@ func (c *Client) writer() Writer {
 	}
 }
 
-func (c *Client) newID(prefix string, n int) string {
+func (c *Client) randomBytes(n int) []byte {
 	b := make([]byte, n)
 	if _, err := io.ReadFull(c.random(), b); err != nil {
 		panic("kudu: random source failed: " + err.Error())
 	}
-	return prefix + "_" + hex.EncodeToString(b)
+	return b
+}
+
+func (c *Client) newID(prefix string, n int) string {
+	return prefix + "_" + hex.EncodeToString(c.randomBytes(n))
+}
+
+// mintLeaseID returns an id the store owns. It is minted inside the acquiring
+// transaction, carries the document sequence it will be written into, and is
+// checked against the leases already present — the id is a bearer capability, so
+// it is never accepted from a caller.
+func (c *Client) mintLeaseID(st *State) string {
+	for {
+		candidate := fmt.Sprintf("lse_%d_%s", st.Seq+1, hex.EncodeToString(c.randomBytes(16)))
+		taken := false
+		for _, lease := range st.Leases {
+			if lease.ID == candidate {
+				taken = true
+				break
+			}
+		}
+		if !taken {
+			return candidate
+		}
+	}
 }
 
 func (c *Client) newToken() string {
@@ -479,7 +530,7 @@ func (c *Client) Acquire(ctx context.Context, req AcquireRequest) (Grant, error)
 		}
 		token := c.newToken()
 		lease := Lease{
-			ID:           c.newID("lse", 16),
+			ID:           c.mintLeaseID(st),
 			TokenHash:    hashToken(token),
 			Resources:    grants,
 			Status:       "held",
@@ -846,6 +897,17 @@ func (c *Client) Status(ctx context.Context, req StatusRequest) (Status, error) 
 		}
 		return views[i].ID < views[j].ID
 	})
+	// An id is a bearer capability: hand it out at creation, to the holder's own
+	// listings, or when the caller asked for one by id — never to a listing anyone
+	// can read.
+	if req.LeaseID == "" && !req.IncludeIDs {
+		for index := range views {
+			if req.Holder.matches(views[index].Holder) {
+				continue
+			}
+			views[index].ID = ""
+		}
+	}
 	status := Status{
 		Format:    st.Format,
 		Seq:       st.Seq,
@@ -859,6 +921,28 @@ func (c *Client) Status(ctx context.Context, req StatusRequest) (Status, error) 
 		status.Recent = st.Recent
 	}
 	return status, nil
+}
+
+// Get returns the whole lease node for one id: resources with their fences,
+// holder, labels, purpose and timings, with the token hash omitted. The caller
+// must already know the id; Get never enumerates.
+func (c *Client) Get(ctx context.Context, leaseID string) (LeaseView, error) {
+	if err := ctx.Err(); err != nil {
+		return LeaseView{}, err
+	}
+	if strings.TrimSpace(leaseID) == "" {
+		return LeaseView{}, fmt.Errorf("%w: get needs a lease id", ErrInvalidRequest)
+	}
+	st, _, err := c.load()
+	if err != nil {
+		return LeaseView{}, err
+	}
+	for _, lease := range st.Leases {
+		if lease.ID == leaseID {
+			return leaseView(lease, c.now()), nil
+		}
+	}
+	return LeaseView{}, fmt.Errorf("%w: %s", ErrLeaseNotFound, leaseID)
 }
 
 // History returns transitions in the requested day range, merged with the
