@@ -521,7 +521,7 @@ func (c *Client) Acquire(ctx context.Context, req AcquireRequest) (Grant, error)
 		if st.Fences == nil {
 			st.Fences = Fences{}
 		}
-		fences := make(map[string]uint64, len(resources))
+		fences := make(Fences, len(resources))
 		grants := make([]ResourceGrant, 0, len(resources))
 		for _, resource := range resources {
 			st.Fences[resource]++
@@ -1305,8 +1305,8 @@ func grantFor(lease Lease, resource string) (ResourceGrant, bool) {
 	return ResourceGrant{}, false
 }
 
-func fencesFor(grants []ResourceGrant) map[string]uint64 {
-	fences := make(map[string]uint64, len(grants))
+func fencesFor(grants []ResourceGrant) Fences {
+	fences := make(Fences, len(grants))
 	for _, grant := range grants {
 		fences[grant.Resource] = grant.Fence
 	}
