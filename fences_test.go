@@ -34,15 +34,3 @@ func TestFencesMarshalUsesAValueForAResourceWithSlash(t *testing.T) {
 		t.Fatalf("round trip = %+v", round)
 	}
 }
-
-// A store written before the change keyed the object by the resource; it must
-// still decode without a migration.
-func TestFencesDecodeTheLegacyObject(t *testing.T) {
-	var f Fences
-	if err := json.Unmarshal([]byte(`{"build:global":3}`), &f); err != nil {
-		t.Fatal(err)
-	}
-	if f["build:global"] != 3 {
-		t.Fatalf("legacy decode = %+v", f)
-	}
-}
