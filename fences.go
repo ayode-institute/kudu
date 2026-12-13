@@ -7,7 +7,6 @@
 package kudu
 
 import (
-	"bytes"
 	"encoding/json"
 	"sort"
 )
@@ -36,29 +35,17 @@ func (f Fences) MarshalJSON() ([]byte, error) {
 	return json.Marshal(entries)
 }
 
-// UnmarshalJSON accepts the array form and the legacy keyed object, so a store
-// written before this change is read without migration.
+// UnmarshalJSON reads the entry array. There is no legacy object form: the
+// store was re-initialized when the representation changed, and an object here
+// is a corrupt document, not a migration to support.
 func (f *Fences) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) > 0 && trimmed[0] == '[' {
-		var entries []fenceEntry
-		if err := json.Unmarshal(data, &entries); err != nil {
-			return err
-		}
-		out := make(Fences, len(entries))
-		for _, entry := range entries {
-			out[entry.Resource] = entry.Fence
-		}
-		*f = out
-		return nil
-	}
-	var legacy map[string]uint64
-	if err := json.Unmarshal(data, &legacy); err != nil {
+	var entries []fenceEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
 		return err
 	}
-	out := make(Fences, len(legacy))
-	for resource, fence := range legacy {
-		out[resource] = fence
+	out := make(Fences, len(entries))
+	for _, entry := range entries {
+		out[entry.Resource] = entry.Fence
 	}
 	*f = out
 	return nil
