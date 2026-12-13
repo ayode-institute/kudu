@@ -34,3 +34,23 @@ func TestFencesMarshalUsesAValueForAResourceWithSlash(t *testing.T) {
 		t.Fatalf("round trip = %+v", round)
 	}
 }
+
+// The same representation is used by a transition's fence and the policy's
+// per-resource capacity; a stack capacity must not become an object key either.
+func TestCapacityUsesTheEntryArray(t *testing.T) {
+	resource := "stack:development/supervisor-roles/blue"
+	data, err := json.Marshal(Capacity{resource: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"`+resource+`":`) {
+		t.Fatalf("the capacity resource is still a key: %s", data)
+	}
+	var round Capacity
+	if err := json.Unmarshal(data, &round); err != nil {
+		t.Fatal(err)
+	}
+	if round[resource] != 4 {
+		t.Fatalf("capacity round trip = %+v", round)
+	}
+}
