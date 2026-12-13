@@ -145,16 +145,16 @@ type Transition struct {
 	Labels    map[string]string `json:"labels,omitempty"`
 	Timing    Timing            `json:"timing,omitzero"`
 	StateRef  StateRef          `json:"state,omitzero"`
-	Fence     map[string]uint64 `json:"fence,omitempty"`
+	Fence     Fences            `json:"fence,omitempty"`
 	By        *By               `json:"by,omitempty"`
 }
 
 // Policy bounds lifetimes and sets per-resource capacity.
 type Policy struct {
-	DefaultCapacity int            `json:"defaultCapacity"`
-	Capacity        map[string]int `json:"capacity,omitempty"`
-	MinTTLSeconds   int            `json:"minTTLSeconds"`
-	MaxTTLSeconds   int            `json:"maxTTLSeconds"`
+	DefaultCapacity int      `json:"defaultCapacity"`
+	Capacity        Capacity `json:"capacity,omitempty"`
+	MinTTLSeconds   int      `json:"minTTLSeconds"`
+	MaxTTLSeconds   int      `json:"maxTTLSeconds"`
 }
 
 // HistoryPolicy records the caller's retention intent. No retention is
