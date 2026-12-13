@@ -86,7 +86,7 @@ func encodeState(st *State) ([]byte, error) {
 		st.Recent = []Transition{}
 	}
 	if st.Fences == nil {
-		st.Fences = map[string]uint64{}
+		st.Fences = Fences{}
 	}
 	b, err := json.Marshal(st)
 	if err != nil {

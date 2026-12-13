@@ -386,7 +386,7 @@ func (c *Client) Init(ctx context.Context) (State, error) {
 		WrittenAt: now,
 		Writer:    c.writer(),
 		Policy:    defaultPolicy(),
-		Fences:    map[string]uint64{},
+		Fences:    Fences{},
 		Leases:    []Lease{},
 		Recent:    []Transition{},
 		History:   HistoryPolicy{},
@@ -468,7 +468,7 @@ func (c *Client) Acquire(ctx context.Context, req AcquireRequest) (Grant, error)
 			waited = 0
 		}
 		if st.Fences == nil {
-			st.Fences = map[string]uint64{}
+			st.Fences = Fences{}
 		}
 		fences := make(map[string]uint64, len(resources))
 		grants := make([]ResourceGrant, 0, len(resources))
