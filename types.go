@@ -168,16 +168,16 @@ type HistoryPolicy struct {
 
 // State is the live document. It is the authority for current leases.
 type State struct {
-	Format    string            `json:"format"`
-	Seq       uint64            `json:"seq"`
-	WriteID   string            `json:"writeId"`
-	WrittenAt time.Time         `json:"writtenAt"`
-	Writer    Writer            `json:"writer"`
-	Policy    Policy            `json:"policy"`
-	Fences    map[string]uint64 `json:"fences,omitempty"`
-	Leases    []Lease           `json:"leases"`
-	Recent    []Transition      `json:"recent"`
-	History   HistoryPolicy     `json:"history"`
+	Format    string        `json:"format"`
+	Seq       uint64        `json:"seq"`
+	WriteID   string        `json:"writeId"`
+	WrittenAt time.Time     `json:"writtenAt"`
+	Writer    Writer        `json:"writer"`
+	Policy    Policy        `json:"policy"`
+	Fences    Fences        `json:"fences,omitempty"`
+	Leases    []Lease       `json:"leases"`
+	Recent    []Transition  `json:"recent"`
+	History   HistoryPolicy `json:"history"`
 }
 
 // LeaseView is a lease with its validity at the time it was read.
