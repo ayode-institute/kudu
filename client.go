@@ -149,6 +149,22 @@ type ShrinkResult struct {
 	HistoryError string `json:"historyError,omitempty"`
 }
 
+// ExpandRequest adds resources to a held lease.
+type ExpandRequest struct {
+	LeaseID   string
+	Token     string
+	Resources []string
+}
+
+// ExpandResult is the outcome of an expansion. Added is the resources the call
+// added; a request whose resources were all already held adds nothing.
+type ExpandResult struct {
+	Lease        Lease    `json:"lease"`
+	Added        []string `json:"added,omitempty"`
+	StateVersion string   `json:"stateVersion"`
+	HistoryError string   `json:"historyError,omitempty"`
+}
+
 // VerifyRequest asks whether a lease currently holds a resource set.
 type VerifyRequest struct {
 	LeaseID   string
@@ -807,6 +823,95 @@ func (c *Client) Shrink(ctx context.Context, req ShrinkRequest) (ShrinkResult, e
 	return result, nil
 }
 
+// Expand adds resources to a lease that the token proves the caller holds. The
+// existing grants and fences are untouched and the expiry is unchanged; only the
+// named resources that are not already held are added. The operation is
+// all-or-nothing: if any added resource is unavailable, nothing is added.
+func (c *Client) Expand(ctx context.Context, req ExpandRequest) (ExpandResult, error) {
+	if strings.TrimSpace(req.LeaseID) == "" || req.Token == "" {
+		return ExpandResult{}, fmt.Errorf("%w: lease id and token are required", ErrInvalidRequest)
+	}
+	add, err := NormalizeResources(req.Resources)
+	if err != nil {
+		return ExpandResult{}, err
+	}
+	var added []string
+	outcome, err := c.update(ctx, func(st *State, from string, now time.Time) ([]Transition, error) {
+		lease := st.lease(req.LeaseID)
+		if lease == nil {
+			return nil, ErrLeaseNotFound
+		}
+		if !tokenMatches(lease.TokenHash, req.Token) {
+			return nil, ErrTokenMismatch
+		}
+		if !lease.ExpiresAt.After(now) {
+			return nil, ErrLeaseExpired
+		}
+		held := make(map[string]bool, len(lease.Resources))
+		for _, grant := range lease.Resources {
+			held[grant.Resource] = true
+		}
+		missing := make([]string, 0, len(add))
+		for _, resource := range add {
+			if !held[resource] {
+				missing = append(missing, resource)
+			}
+		}
+		added = missing
+		if len(missing) == 0 {
+			// Every requested resource is already held: a no-op, with no history
+			// row to replay as a change.
+			return nil, nil
+		}
+		if blockers := blockersForExcept(st, missing, lease.ID, now); len(blockers) > 0 {
+			return nil, &DeniedError{Blockers: blockers}
+		}
+		if st.Fences == nil {
+			st.Fences = Fences{}
+		}
+		fences := make(Fences, len(missing))
+		for _, resource := range missing {
+			st.Fences[resource]++
+			fences[resource] = st.Fences[resource]
+			lease.Resources = append(lease.Resources, ResourceGrant{
+				Resource: resource, GrantedAt: now, Fence: st.Fences[resource],
+			})
+		}
+		sort.Slice(lease.Resources, func(i, j int) bool {
+			return lease.Resources[i].Resource < lease.Resources[j].Resource
+		})
+		row := Transition{
+			TS:        now,
+			Op:        "expand",
+			LeaseID:   lease.ID,
+			Resources: missing,
+			Remaining: resourceNames(lease.Resources),
+			Holder:    &lease.Holder,
+			Purpose:   lease.Purpose,
+			Labels:    lease.Labels,
+			Timing: Timing{
+				AcquiredAt: lease.AcquiredAt,
+				RenewedAt:  lease.RenewedAt,
+				ExpiresAt:  lease.ExpiresAt,
+				TTLSeconds: lease.TTLSeconds,
+			},
+			Fence: fences,
+		}
+		return []Transition{addTransition(st, from, row)}, nil
+	})
+	if err != nil {
+		return ExpandResult{}, err
+	}
+	result := ExpandResult{StateVersion: outcome.Version, Added: added}
+	if lease := outcome.State.lease(req.LeaseID); lease != nil {
+		result.Lease = *lease
+	}
+	if outcome.HistoryErr != nil {
+		result.HistoryError = outcome.HistoryErr.Error()
+	}
+	return result, nil
+}
+
 // Verify reports whether a lease currently holds the requested resources. A
 // negative result is returned with Verified false and no error.
 func (c *Client) Verify(ctx context.Context, req VerifyRequest) (VerifyResult, error) {
@@ -1268,12 +1373,20 @@ func (c *Client) evictExpired(st *State, from string, now time.Time, detector Ho
 }
 
 func blockersFor(st *State, resources []string, now time.Time) []Blocker {
+	return blockersForExcept(st, resources, "", now)
+}
+
+// blockersForExcept is blockersFor with one lease excluded from the count. An
+// expansion must not be blocked by the lease it is expanding: that lease already
+// holds some of the caller's resources, and it is not a competitor for the ones
+// being added.
+func blockersForExcept(st *State, resources []string, exceptLeaseID string, now time.Time) []Blocker {
 	var blockers []Blocker
 	seen := make(map[string]bool)
 	for _, resource := range resources {
 		active := 0
 		for _, lease := range st.Leases {
-			if !lease.ExpiresAt.After(now) {
+			if lease.ID == exceptLeaseID || !lease.ExpiresAt.After(now) {
 				continue
 			}
 			grant, ok := grantFor(lease, resource)

@@ -55,6 +55,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdRelease(ctx, args[1:], stdout, stderr)
 	case "shrink":
 		return cmdShrink(ctx, args[1:], stdout, stderr)
+	case "expand":
+		return cmdExpand(ctx, args[1:], stdout, stderr)
 	case "verify":
 		return cmdVerify(ctx, args[1:], stdout, stderr)
 	case "status":
@@ -81,6 +83,7 @@ Commands:
   renew     extend a held lease
   release   release a held lease
   shrink    drop resources from a held lease
+  expand    add resources to a held lease
   verify    check whether a lease currently holds resources
   status    show current leases
   history   show recorded transitions
@@ -438,6 +441,49 @@ func cmdShrink(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return 0
 	}
 	fmt.Fprintf(stdout, "lease %s now holds %s\n", result.Lease.ID, strings.Join(grantResources(result.Lease.Resources), ", "))
+	return 0
+}
+
+func cmdExpand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("expand", stderr)
+	root := addRoot(fs)
+	leaseID := fs.String("lease", "", "lease id")
+	tokenFile := fs.String("token-file", "", "file holding the holder token")
+	var resources stringList
+	fs.Var(&resources, "resource", "resource to add (repeatable)")
+	jsonOut := fs.Bool("json", false, "print JSON")
+	if err := fs.Parse(args); err != nil {
+		return exitCode(err)
+	}
+	token, err := readToken(*tokenFile)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	client, err := openClient(*root)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	result, err := client.Expand(ctx, kudu.ExpandRequest{LeaseID: *leaseID, Token: token, Resources: resources})
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if result.HistoryError != "" {
+		fmt.Fprintf(stderr, "kudu: warning: history append failed: %s\n", result.HistoryError)
+	}
+	if *jsonOut {
+		if err := printJSON(stdout, result); err != nil {
+			return fail(stderr, err)
+		}
+		return 0
+	}
+	if len(result.Added) == 0 {
+		fmt.Fprintf(stdout, "lease %s already holds %s\n", result.Lease.ID, strings.Join(grantResources(result.Lease.Resources), ", "))
+		return 0
+	}
+	fmt.Fprintf(stdout, "lease %s expanded\n", result.Lease.ID)
+	fmt.Fprintf(stdout, "added: %s\n", strings.Join(result.Added, ", "))
+	fmt.Fprintf(stdout, "now holds: %s\n", strings.Join(grantResources(result.Lease.Resources), ", "))
+	fmt.Fprintf(stdout, "expires: %s\n", formatTime(result.Lease.ExpiresAt))
 	return 0
 }
 

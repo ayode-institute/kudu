@@ -414,3 +414,148 @@ func TestGetReturnsTheWholeNode(t *testing.T) {
 		t.Fatalf("missing lease = %v, want ErrLeaseNotFound", err)
 	}
 }
+// Expanding a lease keeps the existing grants, fences and expiry, adds the new
+// resources, and records one expand transition. Re-adding a shrunk resource is
+// allowed when it is free again.
+func TestExpandAddsResourcesAndPreservesExisting(t *testing.T) {
+	client, _, clock := testClient(t)
+	mustInit(t, client)
+	grant := acquire(t, client, "worker-1", "alpha")
+	alphaFence := grant.Lease.Resources[0].Fence
+	expires := grant.Lease.ExpiresAt
+	*clock = clock.Add(5 * time.Minute)
+
+	expanded, err := client.Expand(context.Background(), ExpandRequest{
+		LeaseID: grant.Lease.ID, Token: grant.Token, Resources: []string{"bravo"},
+	})
+	if err != nil {
+		t.Fatalf("expand: %v", err)
+	}
+	if len(expanded.Added) != 1 || expanded.Added[0] != "bravo" {
+		t.Fatalf("added = %v, want bravo", expanded.Added)
+	}
+	if expanded.Lease.ID != grant.Lease.ID {
+		t.Fatalf("lease id changed: %q", expanded.Lease.ID)
+	}
+	if !expanded.Lease.ExpiresAt.Equal(expires) {
+		t.Fatalf("expand changed the expiry: %v -> %v", expires, expanded.Lease.ExpiresAt)
+	}
+	if len(expanded.Lease.Resources) != 2 {
+		t.Fatalf("resources = %+v, want alpha and bravo", expanded.Lease.Resources)
+	}
+	if expanded.Lease.Resources[0].Resource != "alpha" || expanded.Lease.Resources[0].Fence != alphaFence {
+		t.Fatalf("existing grant changed: %+v", expanded.Lease.Resources[0])
+	}
+	if expanded.Lease.Resources[1].Resource != "bravo" || expanded.Lease.Resources[1].Fence == 0 {
+		t.Fatalf("new grant = %+v", expanded.Lease.Resources[1])
+	}
+	for _, resource := range []string{"alpha", "bravo"} {
+		verified, err := client.Verify(context.Background(), VerifyRequest{LeaseID: grant.Lease.ID, Resources: []string{resource}})
+		if err != nil || !verified.Verified {
+			t.Fatalf("verify %s = %+v, %v", resource, verified, err)
+		}
+	}
+
+	history, err := client.History(context.Background(), HistoryRequest{LeaseID: grant.Lease.ID})
+	if err != nil {
+		t.Fatalf("history: %v", err)
+	}
+	var expandRow *Transition
+	for index := range history {
+		if history[index].Op == "expand" {
+			expandRow = &history[index]
+		}
+	}
+	if expandRow == nil {
+		t.Fatalf("no expand row in %+v", history)
+	}
+	if strings.Join(expandRow.Resources, ",") != "bravo" || strings.Join(expandRow.Remaining, ",") != "alpha,bravo" {
+		t.Fatalf("expand row = %+v", expandRow)
+	}
+	if expandRow.Fence["bravo"] == 0 || expandRow.Holder == nil || expandRow.Holder.Producer != "worker-1" {
+		t.Fatalf("expand row evidence = %+v", expandRow)
+	}
+
+	// A shrunk resource can be added back while it is free.
+	if _, err := client.Shrink(context.Background(), ShrinkRequest{LeaseID: grant.Lease.ID, Token: grant.Token, Resources: []string{"bravo"}}); err != nil {
+		t.Fatalf("shrink: %v", err)
+	}
+	again, err := client.Expand(context.Background(), ExpandRequest{LeaseID: grant.Lease.ID, Token: grant.Token, Resources: []string{"bravo"}})
+	if err != nil {
+		t.Fatalf("re-expand: %v", err)
+	}
+	if len(again.Added) != 1 || again.Added[0] != "bravo" {
+		t.Fatalf("re-added = %v", again.Added)
+	}
+}
+
+// Expansion is all-or-nothing: a resource held by a sibling fails the whole
+// request and leaves the caller's lease exactly as it was.
+func TestExpandDeniesAndLeavesTheLeaseUnchanged(t *testing.T) {
+	client, _, _ := testClient(t)
+	mustInit(t, client)
+	mine := acquire(t, client, "worker-1", "alpha")
+	_ = acquire(t, client, "worker-2", "bravo")
+
+	_, err := client.Expand(context.Background(), ExpandRequest{
+		LeaseID: mine.Lease.ID, Token: mine.Token, Resources: []string{"bravo", "charlie"},
+	})
+	var denied *DeniedError
+	if !errors.As(err, &denied) {
+		t.Fatalf("expand = %v, want DeniedError", err)
+	}
+	if len(denied.Blockers) != 1 || denied.Blockers[0].Resource != "bravo" {
+		t.Fatalf("blockers = %+v, want bravo", denied.Blockers)
+	}
+	for _, resource := range []string{"alpha"} {
+		verified, err := client.Verify(context.Background(), VerifyRequest{LeaseID: mine.Lease.ID, Resources: []string{resource}})
+		if err != nil || !verified.Verified {
+			t.Fatalf("verify %s = %+v, %v", resource, verified, err)
+		}
+	}
+	for _, resource := range []string{"bravo", "charlie"} {
+		verified, err := client.Verify(context.Background(), VerifyRequest{LeaseID: mine.Lease.ID, Resources: []string{resource}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if verified.Verified {
+			t.Fatalf("the failed expansion left %s held", resource)
+		}
+	}
+}
+
+// A request for resources the lease already holds is a no-op, and the error
+// cases match the other token-bearing operations.
+func TestExpandNoOpAndErrors(t *testing.T) {
+	client, _, clock := testClient(t)
+	mustInit(t, client)
+	grant := acquire(t, client, "worker-1", "alpha")
+	historyBefore, err := client.History(context.Background(), HistoryRequest{LeaseID: grant.Lease.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noop, err := client.Expand(context.Background(), ExpandRequest{LeaseID: grant.Lease.ID, Token: grant.Token, Resources: []string{"alpha"}})
+	if err != nil {
+		t.Fatalf("no-op expand: %v", err)
+	}
+	if len(noop.Added) != 0 || len(noop.Lease.Resources) != 1 {
+		t.Fatalf("no-op result = %+v", noop)
+	}
+	historyAfter, err := client.History(context.Background(), HistoryRequest{LeaseID: grant.Lease.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(historyAfter) != len(historyBefore) {
+		t.Fatalf("no-op appended history: %d -> %d", len(historyBefore), len(historyAfter))
+	}
+	if _, err := client.Expand(context.Background(), ExpandRequest{LeaseID: grant.Lease.ID, Token: "wrong", Resources: []string{"bravo"}}); !errors.Is(err, ErrTokenMismatch) {
+		t.Fatalf("wrong token = %v", err)
+	}
+	if _, err := client.Expand(context.Background(), ExpandRequest{LeaseID: "lse_missing", Token: grant.Token, Resources: []string{"bravo"}}); !errors.Is(err, ErrLeaseNotFound) {
+		t.Fatalf("unknown lease = %v", err)
+	}
+	*clock = clock.Add(11 * time.Minute)
+	if _, err := client.Expand(context.Background(), ExpandRequest{LeaseID: grant.Lease.ID, Token: grant.Token, Resources: []string{"bravo"}}); !errors.Is(err, ErrLeaseExpired) {
+		t.Fatalf("expired lease = %v", err)
+	}
+}
