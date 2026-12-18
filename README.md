@@ -134,10 +134,15 @@ the expiry, and the holder token. Use `--token-file` to write the token to a
 new `0600` file instead of printing it. The file is never overwritten.
 
 `shrink` drops resources that are no longer needed while keeping the rest of
-the lease; dropping the last resource ends the lease:
+the lease; dropping the last resource ends the lease. `expand` adds resources
+back under the same lease id, leaving the existing grants, fences and expiry
+untouched:
 
 ```sh
 kudu shrink --root "$HOME/store-mount" --lease lse_… \
+  --token-file "$HOME/.kudu/job-42.token" --resource bravo
+
+kudu expand --root "$HOME/store-mount" --lease lse_… \
   --token-file "$HOME/.kudu/job-42.token" --resource bravo
 ```
 
@@ -300,6 +305,7 @@ Every history row has this shape:
 | `renew` | a lease's expiry was extended |
 | `release` | a lease ended, including by shrinking its last resource |
 | `shrink` | named resources were dropped from a lease |
+| `expand` | named resources were added to a held lease |
 | `expire` | an expired lease was removed by an acquisition |
 
 `state.fromVersion` and `state.toVersion` name the content versions of the
@@ -309,9 +315,9 @@ release and expiry; `timing.waitedMillis` measures how long the caller waited
 before the grant.
 
 An `expire` row names the detector in `by` and preserves the expired holder in
-`holder`. A `release` or `shrink` row names the holder in `holder`; a `shrink`
-row lists the dropped names in `resources` and the retained names in
-`remaining`.
+`holder`. A `release`, `shrink` or `expand` row names the holder in `holder`; a
+`shrink` row lists the dropped names in `resources`, and an `expand` row lists
+the added names in `resources`; both list the retained names in `remaining`.
 
 ## Commands
 
@@ -322,6 +328,7 @@ row lists the dropped names in `resources` and the retained names in
 | `kudu renew` | extend a lease using its holder token |
 | `kudu release` | end a lease using its holder token |
 | `kudu shrink` | drop named resources from a lease using its holder token |
+| `kudu expand` | add named resources to a lease using its holder token |
 | `kudu verify` | report whether a lease currently holds the named resources |
 | `kudu status` | show current leases, expiries and fences |
 | `kudu history` | show recorded transitions for a day or range |
@@ -332,8 +339,8 @@ Common flags:
 
 - `--root PATH` (or `KUDU_ROOT`) is the mounted store root and is required.
 - `--json` prints a stable JSON result.
-- `--token-file PATH` writes (on acquire) or reads (on renew, release, shrink)
-  the holder token. Tokens are not accepted on the command line.
+- `--token-file PATH` writes (on acquire) or reads (on renew, release, shrink,
+  expand) the holder token. Tokens are not accepted on the command line.
 
 `kudu init` creates `_leases`; if the directory already exists without a
 document, it refuses and requires an operator to resolve the partial state.
