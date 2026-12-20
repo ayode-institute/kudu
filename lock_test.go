@@ -172,7 +172,8 @@ func TestReclaimBreaksSuspectLockAtomically(t *testing.T) {
 func TestReclaimRefusesAHeldLock(t *testing.T) {
 	client, _, _ := testClient(t)
 	mustInit(t, client)
-	held := acquireLock(t, client, "blesbok", time.Minute, "agentlog:test#1")
+	self := currentProcess()
+	held := acquireLockAs(t, client, HolderInput{Producer: "blesbok", Process: &self}, time.Minute, "agentlog:test#1")
 
 	_, err := client.Acquire(context.Background(), AcquireRequest{
 		Resources: []string{"agentlog:test#1"},
@@ -360,8 +361,8 @@ func TestExplainNamesReclaimEvidence(t *testing.T) {
 	if held.Reclaim == nil || !held.Reclaim.Allowed {
 		t.Fatalf("held reclaim guidance = %+v", held.Reclaim)
 	}
-	if len(held.Reclaim.Evidence) != 1 || held.Reclaim.Evidence[0] != EvidenceOperator {
-		t.Fatalf("held evidence = %v, want only operator", held.Reclaim.Evidence)
+	if len(held.Reclaim.Evidence) != 2 || held.Reclaim.Evidence[0] != EvidenceProcessGone {
+		t.Fatalf("held evidence = %v, want the two verifiable proofs", held.Reclaim.Evidence)
 	}
 
 	*clock = clock.Add(2 * time.Minute)
@@ -404,5 +405,45 @@ func TestVerifyEvidenceChecksOnlySameHostProof(t *testing.T) {
 	}
 	if verifyEvidence(EvidenceOperator, gone, self) {
 		t.Fatal("operator evidence must remain an attestation")
+	}
+}
+
+// Verified proof is stronger than the suspect clock: a held lock whose holder is
+// provably gone can be reclaimed at once, without waiting out the window.
+func TestReclaimBreaksAHeldLockWithVerifiedProof(t *testing.T) {
+	client, _, _ := testClient(t)
+	mustInit(t, client)
+	held := acquireLockAs(t, client, HolderInput{
+		Producer: "dead-blesbok",
+		Process:  &Process{Host: "alpha-host", PID: 1073741824, BootID: "boot-test", StartTicks: 1},
+	}, time.Hour, "agentlog:test#1")
+
+	grant, err := client.Acquire(context.Background(), AcquireRequest{
+		Resources: []string{"agentlog:test#1"},
+		Mode:      ModeLock,
+		Holder:    HolderInput{Producer: "heir"},
+		Reclaim:   &Reclaim{LeaseID: held.Lease.ID, Evidence: Evidence{Kind: EvidenceProcessGone}},
+	})
+	if err != nil {
+		t.Fatalf("verified reclaim of a held lock: %v", err)
+	}
+	if grant.Lease.ID == held.Lease.ID {
+		t.Fatal("reclaim returned the broken lock")
+	}
+	explanation, err := client.Explain(context.Background(), held.Lease.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var broke bool
+	for _, row := range explanation.Transitions {
+		if row.Op == "break" {
+			broke = true
+			if row.Evidence == nil || !row.Evidence.Verified {
+				t.Fatalf("break evidence = %+v, want verified", row.Evidence)
+			}
+		}
+	}
+	if !broke {
+		t.Fatal("history has no break row")
 	}
 }

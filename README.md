@@ -84,9 +84,14 @@ break it:
 Time passing is **not** evidence, and neither is unreachability: a partition
 must not let a live writer lose its lock. `process-gone` and `boot-changed` are
 verified by Kudu when the holder is on the same host; evidence from another
-host is recorded as an attestation with `verified: false`, not rejected. A lock
-is exclusive, so every resource it names must have capacity 1. It records
-`suspectAfterSeconds`, `lastSeenAt` and `suspectAt` instead of `expiresAt`.
+host is recorded as an attestation with `verified: false`, not rejected. A
+suspect lock may be reclaimed with any proof kind. A **held** lock may be
+reclaimed only when the proof is verified — a changed boot, or a PID that is
+gone or reused — so a crashed holder is recovered at once without waiting out
+the window; a held lock whose proof cannot be verified waits for its window or
+an operator break. A lock is exclusive, so every resource it names must have
+capacity 1. It records `suspectAfterSeconds`, `lastSeenAt` and `suspectAt`
+instead of `expiresAt`.
 
 ## Requirements
 
