@@ -63,6 +63,60 @@ func (p Policy) checkTTL(seconds int) error {
 	return nil
 }
 
+// leaseMode reads a lease's mode. An empty mode is a lease written before modes
+// existed and stays a lease.
+func leaseMode(lease Lease) string {
+	if lease.Mode == "" {
+		return ModeLease
+	}
+	return lease.Mode
+}
+
+// modeLabel is the mode to record on a history row: empty for a lease, the
+// lock label for a lock.
+func modeLabel(lease Lease) string {
+	if leaseMode(lease) == ModeLock {
+		return ModeLock
+	}
+	return ""
+}
+
+// leaseBlocks reports whether a live lease blocks a resource. A lock blocks
+// until it is released or broken, even after its holder has gone silent; a
+// lease stops blocking at ExpiresAt.
+func leaseBlocks(lease Lease, now time.Time) bool {
+	if leaseMode(lease) == ModeLock {
+		return true
+	}
+	return lease.ExpiresAt.After(now)
+}
+
+func suspectSeconds(window time.Duration) (int, error) {
+	if window == 0 {
+		window = DefaultSuspectAfter
+	}
+	if window < MinSuspectAfter || window > MaxSuspectAfter {
+		return 0, fmt.Errorf("%w: suspect window must be between %s and %s", ErrInvalidRequest, MinSuspectAfter, MaxSuspectAfter)
+	}
+	seconds := int(window / time.Second)
+	if window%time.Second != 0 {
+		seconds++
+	}
+	return seconds, nil
+}
+
+func validEvidenceKind(kind string) bool {
+	switch kind {
+	case EvidenceProcessGone, EvidenceBootChanged, EvidenceHolderStopped, EvidenceOperator:
+		return true
+	}
+	return false
+}
+
+func evidenceKinds() []string {
+	return []string{EvidenceProcessGone, EvidenceBootChanged, EvidenceHolderStopped, EvidenceOperator}
+}
+
 func decodeState(data []byte) (*State, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
@@ -174,8 +228,23 @@ func validateState(st *State, now time.Time) error {
 			return fmt.Errorf("%w: duplicate or empty lease id %q", ErrCorruptState, lease.ID)
 		}
 		ids[lease.ID] = true
-		if lease.Status != "held" {
+		if lease.Status != "held" && !(leaseMode(*lease) == ModeLock && lease.Status == "suspect") {
 			return fmt.Errorf("%w: lease %s has status %q", ErrCorruptState, lease.ID, lease.Status)
+		}
+		switch leaseMode(*lease) {
+		case ModeLease:
+			if lease.TTLSeconds <= 0 || !lease.ExpiresAt.After(lease.AcquiredAt) {
+				return fmt.Errorf("%w: lease %s has an invalid lifetime", ErrCorruptState, lease.ID)
+			}
+		case ModeLock:
+			if lease.SuspectAfterSeconds <= 0 || lease.SuspectAt.IsZero() || lease.LastSeenAt.IsZero() {
+				return fmt.Errorf("%w: lock %s has an incomplete suspect window", ErrCorruptState, lease.ID)
+			}
+			if !lease.ExpiresAt.IsZero() || lease.TTLSeconds != 0 {
+				return fmt.Errorf("%w: lock %s carries lease timing", ErrCorruptState, lease.ID)
+			}
+		default:
+			return fmt.Errorf("%w: lease %s has mode %q", ErrCorruptState, lease.ID, lease.Mode)
 		}
 		if !validTokenHash(lease.TokenHash) {
 			return fmt.Errorf("%w: lease %s has an invalid token hash", ErrCorruptState, lease.ID)
@@ -208,9 +277,6 @@ func validateState(st *State, now time.Time) error {
 		if lease.RequestedAt.IsZero() || lease.AcquiredAt.IsZero() || lease.RenewedAt.IsZero() {
 			return fmt.Errorf("%w: lease %s has incomplete timing", ErrCorruptState, lease.ID)
 		}
-		if lease.TTLSeconds <= 0 || !lease.ExpiresAt.After(lease.AcquiredAt) {
-			return fmt.Errorf("%w: lease %s has an invalid lifetime", ErrCorruptState, lease.ID)
-		}
 		names := resourceNames(lease.Resources)
 		normalized, err := NormalizeResources(names)
 		if err != nil {
@@ -231,8 +297,12 @@ func validateState(st *State, now time.Time) error {
 			if st.Fences[grant.Resource] < grant.Fence {
 				return fmt.Errorf("%w: lease %s has a fence ahead of the counter", ErrCorruptState, lease.ID)
 			}
-			if lease.ExpiresAt.After(now) {
+			if leaseBlocks(*lease, now) {
 				active[grant.Resource]++
+			}
+			if leaseMode(*lease) == ModeLock && st.Policy.capacity(grant.Resource) != 1 {
+				return fmt.Errorf("%w: lock %s holds %q, whose capacity is %d",
+					ErrCorruptState, lease.ID, grant.Resource, st.Policy.capacity(grant.Resource))
 			}
 		}
 	}
@@ -307,6 +377,18 @@ func validateLabels(labels map[string]string) error {
 func leaseView(lease Lease, now time.Time) LeaseView {
 	// The token hash never leaves the store, in any view.
 	lease.TokenHash = ""
+	if leaseMode(lease) == ModeLock {
+		suspect := lease.Status == "suspect" || (!lease.SuspectAt.IsZero() && !lease.SuspectAt.After(now))
+		if suspect && lease.Status == "held" {
+			// The row is marked on the next mutation; the view is honest now.
+			lease.Status = "suspect"
+		}
+		remaining := int64(0)
+		if !suspect {
+			remaining = int64(lease.SuspectAt.Sub(now) / time.Second)
+		}
+		return LeaseView{Lease: lease, Valid: true, Suspect: suspect, RemainingSeconds: remaining}
+	}
 	expired := !lease.ExpiresAt.After(now)
 	remaining := int64(0)
 	if !expired {

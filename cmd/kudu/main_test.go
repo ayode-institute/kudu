@@ -23,6 +23,9 @@ func TestHelpVersionAndLicense(t *testing.T) {
 	if !strings.Contains(stdout.String(), "expand") {
 		t.Fatalf("--help output does not list expand: %s", stdout.String())
 	}
+	if !strings.Contains(stdout.String(), "break") {
+		t.Fatalf("--help output does not list break: %s", stdout.String())
+	}
 
 	stdout.Reset()
 	stderr.Reset()

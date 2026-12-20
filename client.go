@@ -97,12 +97,57 @@ type HolderInput struct {
 
 // AcquireRequest asks for exclusive access to a resource set.
 type AcquireRequest struct {
-	Resources   []string
-	TTL         time.Duration
+	Resources []string
+	// Mode is ModeLease (default) or ModeLock.
+	Mode string
+	// TTL is the lease lifetime. It is refused in lock mode.
+	TTL time.Duration
+	// SuspectAfter is the lock heartbeat window. It is refused in lease mode.
+	SuspectAfter time.Duration
+	// Reclaim asks to break the named suspect lock and acquire in one commit.
+	// It is only valid in lock mode.
+	Reclaim     *Reclaim
 	Holder      HolderInput
 	Purpose     string
 	Labels      map[string]string
 	RequestedAt time.Time
+}
+
+// Evidence is the proof a caller offers for breaking a lock. Time passing is
+// not evidence; only the holder's death, its own stopped verdict, or a named
+// operator decision is. Verified records whether Kudu could check the claim
+// itself; an attestation from another host is recorded, not rejected.
+type Evidence struct {
+	Kind     string    `json:"kind"`
+	Detail   string    `json:"detail,omitempty"`
+	Verified bool      `json:"verified,omitempty"`
+	At       time.Time `json:"at,omitzero"`
+}
+
+// Reclaim names the suspect lock a caller believes it may replace. Kudu checks
+// that the named lease is the blocker and is suspect before breaking it, and
+// breaks and grants in one compare-and-swap.
+type Reclaim struct {
+	LeaseID  string   `json:"leaseId"`
+	Evidence Evidence `json:"evidence"`
+}
+
+// BreakRequest ends a lock without acquiring it. A held lock may be broken only
+// with operator evidence; a suspect lock may be broken with any valid evidence.
+type BreakRequest struct {
+	LeaseID  string
+	Evidence Evidence
+	By       HolderInput
+	Reason   string
+}
+
+// BreakResult is the outcome of a break.
+type BreakResult struct {
+	Lease        Lease     `json:"lease"`
+	BrokenAt     time.Time `json:"brokenAt"`
+	HoldMillis   int64     `json:"holdMillis"`
+	StateVersion string    `json:"stateVersion"`
+	HistoryError string    `json:"historyError,omitempty"`
 }
 
 // RenewRequest extends a held lease.
@@ -480,15 +525,43 @@ func (c *Client) Init(ctx context.Context) (State, error) {
 	return *st, nil
 }
 
-// Acquire grants a lease over the whole resource set, or reports the leases
-// that block it. Expired leases are evicted in the same commit.
+// Acquire grants a claim over the whole resource set, or reports the claims that
+// block it. A lease is freed by expiry; a lock is freed only by release or by a
+// reclaim that proves its holder gone. Expired leases are evicted in the same
+// commit.
 func (c *Client) Acquire(ctx context.Context, req AcquireRequest) (Grant, error) {
 	resources, err := NormalizeResources(req.Resources)
 	if err != nil {
 		return Grant{}, err
 	}
+	mode, err := normalizeMode(req.Mode)
+	if err != nil {
+		return Grant{}, err
+	}
+	if mode == ModeLease && req.SuspectAfter != 0 {
+		return Grant{}, fmt.Errorf("%w: a suspect window is only valid in lock mode", ErrInvalidRequest)
+	}
+	if mode == ModeLock && req.TTL != 0 {
+		return Grant{}, fmt.Errorf("%w: lock mode takes a suspect window, not a ttl", ErrInvalidRequest)
+	}
+	if req.Reclaim != nil && mode != ModeLock {
+		return Grant{}, fmt.Errorf("%w: reclaim is only valid in lock mode", ErrInvalidRequest)
+	}
 	if req.TTL < 0 {
 		return Grant{}, fmt.Errorf("%w: ttl must not be negative", ErrInvalidRequest)
+	}
+	var reclaim Evidence
+	if req.Reclaim != nil {
+		if strings.TrimSpace(req.Reclaim.LeaseID) == "" {
+			return Grant{}, fmt.Errorf("%w: reclaim needs the suspect lease id", ErrInvalidRequest)
+		}
+		reclaim, err = normalizeEvidence(req.Reclaim.Evidence)
+		if err != nil {
+			return Grant{}, err
+		}
+		if reclaim.Kind == EvidenceOperator {
+			return Grant{}, fmt.Errorf("%w: reclaim is proof-only; use Break for an operator decision", ErrInvalidRequest)
+		}
 	}
 	holder, err := c.buildHolder(req.Holder)
 	if err != nil {
@@ -505,23 +578,98 @@ func (c *Client) Acquire(ctx context.Context, req AcquireRequest) (Grant, error)
 		labels = holder.Labels
 	}
 	ttlSeconds := 0
-	if req.TTL != 0 {
+	suspect := 0
+	if mode == ModeLock {
+		suspect, err = suspectSeconds(req.SuspectAfter)
+		if err != nil {
+			return Grant{}, err
+		}
+	} else if req.TTL != 0 {
 		ttlSeconds, err = leaseTTLSeconds(req.TTL)
 		if err != nil {
 			return Grant{}, err
 		}
 	}
+	rowMode := ""
+	if mode == ModeLock {
+		rowMode = ModeLock
+	}
 	var grant *Grant
 	outcome, err := c.update(ctx, func(st *State, from string, now time.Time) ([]Transition, error) {
-		seconds := ttlSeconds
-		if seconds == 0 {
-			seconds = DefaultTTLSeconds
-		}
-		if err := st.Policy.checkTTL(seconds); err != nil {
-			return nil, err
-		}
 		rows := c.evictExpired(st, from, now, holder)
-		if blockers := blockersFor(st, resources, now); len(blockers) > 0 {
+		rows = append(rows, c.observeLocks(st, from, now)...)
+		seconds := ttlSeconds
+		if mode == ModeLock {
+			for _, resource := range resources {
+				if st.Policy.capacity(resource) != 1 {
+					return nil, fmt.Errorf("%w: lock resource %q has capacity %d; a lock is exclusive",
+						ErrInvalidRequest, resource, st.Policy.capacity(resource))
+				}
+			}
+		} else {
+			if seconds == 0 {
+				seconds = DefaultTTLSeconds
+			}
+			if err := st.Policy.checkTTL(seconds); err != nil {
+				return nil, err
+			}
+		}
+		if req.Reclaim != nil {
+			target := st.lease(req.Reclaim.LeaseID)
+			if target == nil {
+				return rows, fmt.Errorf("%w: %s is not held", ErrReclaim, req.Reclaim.LeaseID)
+			}
+			if leaseMode(*target) != ModeLock {
+				return rows, fmt.Errorf("%w: %s is a lease, not a lock", ErrReclaim, req.Reclaim.LeaseID)
+			}
+			if target.Status != "suspect" {
+				return rows, fmt.Errorf("%w: %s is %s; only a suspect lock may be reclaimed",
+					ErrLockNotSuspect, req.Reclaim.LeaseID, target.Status)
+			}
+			blocked := false
+			for _, resource := range resources {
+				if hasResource(target.Resources, resource) {
+					blocked = true
+					break
+				}
+			}
+			if !blocked {
+				return rows, fmt.Errorf("%w: %s holds none of the requested resources", ErrReclaim, req.Reclaim.LeaseID)
+			}
+			if others := blockersForExcept(st, resources, target.ID, now); len(others) > 0 {
+				return rows, &DeniedError{Blockers: others}
+			}
+			evidence := reclaim
+			if evidence.At.IsZero() || evidence.At.After(now) {
+				evidence.At = now
+			}
+			removed := st.removeLease(target.ID)
+			if removed == nil {
+				return rows, fmt.Errorf("%w: %s is not held", ErrReclaim, req.Reclaim.LeaseID)
+			}
+			evidence.Verified = verifyEvidence(evidence.Kind, removed.Holder.Process, c.process())
+			row := Transition{
+				TS:        now,
+				Op:        "break",
+				Mode:      ModeLock,
+				LeaseID:   removed.ID,
+				Resources: resourceNames(removed.Resources),
+				Holder:    &removed.Holder,
+				Purpose:   removed.Purpose,
+				Labels:    removed.Labels,
+				Timing: Timing{
+					AcquiredAt: removed.AcquiredAt,
+					LastSeenAt: removed.LastSeenAt,
+					SuspectAt:  removed.SuspectAt,
+					ReleasedAt: now,
+					HoldMillis: elapsedMillis(now, removed.AcquiredAt),
+				},
+				Fence:    fencesFor(removed.Resources),
+				By:       byFor(holder, "reclaim: "+evidence.Kind),
+				Evidence: &evidence,
+			}
+			rows = append(rows, addTransition(st, from, row))
+		} else if blockers := blockersFor(st, resources, now); len(blockers) > 0 {
 			return rows, &DeniedError{Blockers: blockers}
 		}
 		requestedAt := req.RequestedAt
@@ -556,27 +704,38 @@ func (c *Client) Acquire(ctx context.Context, req AcquireRequest) (Grant, error)
 			RequestedAt:  requestedAt,
 			AcquiredAt:   now,
 			RenewedAt:    now,
-			ExpiresAt:    now.Add(time.Duration(seconds) * time.Second),
-			TTLSeconds:   seconds,
 			RenewalCount: 0,
+			Mode:         rowMode,
+		}
+		timing := Timing{
+			RequestedAt:  requestedAt,
+			AcquiredAt:   now,
+			WaitedMillis: waited,
+		}
+		if mode == ModeLock {
+			lease.SuspectAfterSeconds = suspect
+			lease.LastSeenAt = now
+			lease.SuspectAt = now.Add(time.Duration(suspect) * time.Second)
+			timing.LastSeenAt = lease.LastSeenAt
+			timing.SuspectAt = lease.SuspectAt
+		} else {
+			lease.ExpiresAt = now.Add(time.Duration(seconds) * time.Second)
+			lease.TTLSeconds = seconds
+			timing.ExpiresAt = lease.ExpiresAt
+			timing.TTLSeconds = seconds
 		}
 		st.Leases = append(st.Leases, lease)
 		row := Transition{
 			TS:        now,
 			Op:        "acquire",
+			Mode:      rowMode,
 			LeaseID:   lease.ID,
 			Resources: resources,
 			Holder:    &lease.Holder,
 			Purpose:   lease.Purpose,
 			Labels:    lease.Labels,
-			Timing: Timing{
-				RequestedAt:  requestedAt,
-				AcquiredAt:   now,
-				ExpiresAt:    lease.ExpiresAt,
-				TTLSeconds:   seconds,
-				WaitedMillis: waited,
-			},
-			Fence: fences,
+			Timing:    timing,
+			Fence:     fences,
 		}
 		rows = append(rows, addTransition(st, from, row))
 		grant = &Grant{Lease: lease, Token: token}
@@ -607,12 +766,41 @@ func (c *Client) Renew(ctx context.Context, req RenewRequest) (RenewResult, erro
 		return RenewResult{}, fmt.Errorf("%w: ttl must not be negative", ErrInvalidRequest)
 	}
 	outcome, err := c.update(ctx, func(st *State, from string, now time.Time) ([]Transition, error) {
+		rows := c.observeLocks(st, from, now)
 		lease := st.lease(req.LeaseID)
 		if lease == nil {
 			return nil, ErrLeaseNotFound
 		}
 		if !tokenMatches(lease.TokenHash, req.Token) {
 			return nil, ErrTokenMismatch
+		}
+		if leaseMode(*lease) == ModeLock {
+			if req.TTL != 0 {
+				return nil, fmt.Errorf("%w: lock mode renews the heartbeat, not a ttl", ErrInvalidRequest)
+			}
+			lease.RenewedAt = now
+			lease.LastSeenAt = now
+			lease.SuspectAt = now.Add(time.Duration(lease.SuspectAfterSeconds) * time.Second)
+			lease.Status = "held"
+			lease.RenewalCount++
+			row := Transition{
+				TS:        now,
+				Op:        "renew",
+				Mode:      ModeLock,
+				LeaseID:   lease.ID,
+				Resources: resourceNames(lease.Resources),
+				Holder:    &lease.Holder,
+				Purpose:   lease.Purpose,
+				Labels:    lease.Labels,
+				Timing: Timing{
+					AcquiredAt: lease.AcquiredAt,
+					RenewedAt:  lease.RenewedAt,
+					LastSeenAt: lease.LastSeenAt,
+					SuspectAt:  lease.SuspectAt,
+				},
+				Fence: fencesFor(lease.Resources),
+			}
+			return append(rows, addTransition(st, from, row)), nil
 		}
 		if !lease.ExpiresAt.After(now) {
 			return nil, ErrLeaseExpired
@@ -648,7 +836,7 @@ func (c *Client) Renew(ctx context.Context, req RenewRequest) (RenewResult, erro
 			},
 			Fence: fencesFor(lease.Resources),
 		}
-		return []Transition{addTransition(st, from, row)}, nil
+		return append(rows, addTransition(st, from, row)), nil
 	})
 	if err != nil {
 		return RenewResult{}, err
@@ -670,6 +858,7 @@ func (c *Client) Release(ctx context.Context, req ReleaseRequest) (ReleaseResult
 	}
 	var released *Lease
 	outcome, err := c.update(ctx, func(st *State, from string, now time.Time) ([]Transition, error) {
+		rows := c.observeLocks(st, from, now)
 		lease := st.lease(req.LeaseID)
 		if lease == nil {
 			return nil, ErrLeaseNotFound
@@ -677,7 +866,7 @@ func (c *Client) Release(ctx context.Context, req ReleaseRequest) (ReleaseResult
 		if !tokenMatches(lease.TokenHash, req.Token) {
 			return nil, ErrTokenMismatch
 		}
-		if !lease.ExpiresAt.After(now) {
+		if leaseMode(*lease) != ModeLock && !lease.ExpiresAt.After(now) {
 			return nil, ErrLeaseExpired
 		}
 		removed := st.removeLease(req.LeaseID)
@@ -689,6 +878,7 @@ func (c *Client) Release(ctx context.Context, req ReleaseRequest) (ReleaseResult
 		row := Transition{
 			TS:        now,
 			Op:        "release",
+			Mode:      modeLabel(*removed),
 			LeaseID:   removed.ID,
 			Resources: resourceNames(removed.Resources),
 			Holder:    &removed.Holder,
@@ -697,13 +887,15 @@ func (c *Client) Release(ctx context.Context, req ReleaseRequest) (ReleaseResult
 			Timing: Timing{
 				AcquiredAt: removed.AcquiredAt,
 				ExpiresAt:  removed.ExpiresAt,
+				LastSeenAt: removed.LastSeenAt,
+				SuspectAt:  removed.SuspectAt,
 				ReleasedAt: now,
 				TTLSeconds: removed.TTLSeconds,
 				HoldMillis: hold,
 			},
 			Fence: fencesFor(removed.Resources),
 		}
-		return []Transition{addTransition(st, from, row)}, nil
+		return append(rows, addTransition(st, from, row)), nil
 	})
 	if err != nil {
 		return ReleaseResult{}, err
@@ -723,6 +915,90 @@ func (c *Client) Release(ctx context.Context, req ReleaseRequest) (ReleaseResult
 	return result, nil
 }
 
+// Break ends a lock without acquiring it. A suspect lock may be broken with any
+// valid evidence; a held lock only with a named operator decision. The break is
+// recorded with the actor and the evidence that justified it.
+func (c *Client) Break(ctx context.Context, req BreakRequest) (BreakResult, error) {
+	if strings.TrimSpace(req.LeaseID) == "" {
+		return BreakResult{}, fmt.Errorf("%w: lease id is required", ErrInvalidRequest)
+	}
+	evidence, err := normalizeEvidence(req.Evidence)
+	if err != nil {
+		return BreakResult{}, err
+	}
+	actor, err := c.buildHolder(req.By)
+	if err != nil {
+		return BreakResult{}, err
+	}
+	if err := validateText("reason", req.Reason, MaxPurposeBytes); err != nil {
+		return BreakResult{}, err
+	}
+	var broken *Lease
+	outcome, err := c.update(ctx, func(st *State, from string, now time.Time) ([]Transition, error) {
+		rows := c.observeLocks(st, from, now)
+		lease := st.lease(req.LeaseID)
+		if lease == nil {
+			return nil, ErrLeaseNotFound
+		}
+		if leaseMode(*lease) != ModeLock {
+			return nil, fmt.Errorf("%w: %s is a lease, not a lock", ErrReclaim, req.LeaseID)
+		}
+		if lease.Status != "suspect" && evidence.Kind != EvidenceOperator {
+			return nil, fmt.Errorf("%w: %s is held; only operator evidence may break it", ErrLockNotSuspect, req.LeaseID)
+		}
+		if evidence.At.IsZero() || evidence.At.After(now) {
+			evidence.At = now
+		}
+		removed := st.removeLease(req.LeaseID)
+		if removed == nil {
+			return nil, ErrLeaseNotFound
+		}
+		broken = removed
+		evidence.Verified = verifyEvidence(evidence.Kind, removed.Holder.Process, c.process())
+		reason := req.Reason
+		if reason == "" {
+			reason = "break: " + evidence.Kind
+		}
+		row := Transition{
+			TS:        now,
+			Op:        "break",
+			Mode:      ModeLock,
+			LeaseID:   removed.ID,
+			Resources: resourceNames(removed.Resources),
+			Holder:    &removed.Holder,
+			Purpose:   removed.Purpose,
+			Labels:    removed.Labels,
+			Timing: Timing{
+				AcquiredAt: removed.AcquiredAt,
+				LastSeenAt: removed.LastSeenAt,
+				SuspectAt:  removed.SuspectAt,
+				ReleasedAt: now,
+				HoldMillis: elapsedMillis(now, removed.AcquiredAt),
+			},
+			Fence:    fencesFor(removed.Resources),
+			By:       &By{Producer: actor.Producer, Subject: actor.Subject, Reason: reason, Process: actor.Process},
+			Evidence: &evidence,
+		}
+		return append(rows, addTransition(st, from, row)), nil
+	})
+	if err != nil {
+		return BreakResult{}, err
+	}
+	result := BreakResult{StateVersion: outcome.Version}
+	if broken != nil {
+		result.Lease = *broken
+	}
+	if len(outcome.Rows) > 0 {
+		row := outcome.Rows[len(outcome.Rows)-1]
+		result.BrokenAt = row.Timing.ReleasedAt
+		result.HoldMillis = row.Timing.HoldMillis
+	}
+	if outcome.HistoryErr != nil {
+		result.HistoryError = outcome.HistoryErr.Error()
+	}
+	return result, nil
+}
+
 // Shrink drops the named resources from a lease. Dropping the last resource
 // ends the lease.
 func (c *Client) Shrink(ctx context.Context, req ShrinkRequest) (ShrinkResult, error) {
@@ -734,6 +1010,7 @@ func (c *Client) Shrink(ctx context.Context, req ShrinkRequest) (ShrinkResult, e
 		return ShrinkResult{}, err
 	}
 	outcome, err := c.update(ctx, func(st *State, from string, now time.Time) ([]Transition, error) {
+		rows := c.observeLocks(st, from, now)
 		lease := st.lease(req.LeaseID)
 		if lease == nil {
 			return nil, ErrLeaseNotFound
@@ -741,7 +1018,7 @@ func (c *Client) Shrink(ctx context.Context, req ShrinkRequest) (ShrinkResult, e
 		if !tokenMatches(lease.TokenHash, req.Token) {
 			return nil, ErrTokenMismatch
 		}
-		if !lease.ExpiresAt.After(now) {
+		if leaseMode(*lease) != ModeLock && !lease.ExpiresAt.After(now) {
 			return nil, ErrLeaseExpired
 		}
 		held := make(map[string]bool, len(lease.Resources))
@@ -771,6 +1048,7 @@ func (c *Client) Shrink(ctx context.Context, req ShrinkRequest) (ShrinkResult, e
 			row := Transition{
 				TS:        now,
 				Op:        "release",
+				Mode:      modeLabel(removed),
 				LeaseID:   removed.ID,
 				Resources: drop,
 				Holder:    &removed.Holder,
@@ -779,18 +1057,21 @@ func (c *Client) Shrink(ctx context.Context, req ShrinkRequest) (ShrinkResult, e
 				Timing: Timing{
 					AcquiredAt: removed.AcquiredAt,
 					ExpiresAt:  removed.ExpiresAt,
+					LastSeenAt: removed.LastSeenAt,
+					SuspectAt:  removed.SuspectAt,
 					ReleasedAt: now,
 					TTLSeconds: removed.TTLSeconds,
 					HoldMillis: hold,
 				},
 				Fence: fences,
 			}
-			return []Transition{addTransition(st, from, row)}, nil
+			return append(rows, addTransition(st, from, row)), nil
 		}
 		lease.Resources = keep
 		row := Transition{
 			TS:        now,
 			Op:        "shrink",
+			Mode:      modeLabel(*lease),
 			LeaseID:   lease.ID,
 			Resources: drop,
 			Remaining: resourceNames(keep),
@@ -800,12 +1081,14 @@ func (c *Client) Shrink(ctx context.Context, req ShrinkRequest) (ShrinkResult, e
 			Timing: Timing{
 				RenewedAt:  lease.RenewedAt,
 				ExpiresAt:  lease.ExpiresAt,
+				LastSeenAt: lease.LastSeenAt,
+				SuspectAt:  lease.SuspectAt,
 				ReleasedAt: now,
 				TTLSeconds: lease.TTLSeconds,
 			},
 			Fence: fences,
 		}
-		return []Transition{addTransition(st, from, row)}, nil
+		return append(rows, addTransition(st, from, row)), nil
 	})
 	if err != nil {
 		return ShrinkResult{}, err
@@ -837,6 +1120,7 @@ func (c *Client) Expand(ctx context.Context, req ExpandRequest) (ExpandResult, e
 	}
 	var added []string
 	outcome, err := c.update(ctx, func(st *State, from string, now time.Time) ([]Transition, error) {
+		rows := c.observeLocks(st, from, now)
 		lease := st.lease(req.LeaseID)
 		if lease == nil {
 			return nil, ErrLeaseNotFound
@@ -844,7 +1128,7 @@ func (c *Client) Expand(ctx context.Context, req ExpandRequest) (ExpandResult, e
 		if !tokenMatches(lease.TokenHash, req.Token) {
 			return nil, ErrTokenMismatch
 		}
-		if !lease.ExpiresAt.After(now) {
+		if leaseMode(*lease) != ModeLock && !lease.ExpiresAt.After(now) {
 			return nil, ErrLeaseExpired
 		}
 		held := make(map[string]bool, len(lease.Resources))
@@ -862,6 +1146,14 @@ func (c *Client) Expand(ctx context.Context, req ExpandRequest) (ExpandResult, e
 			// Every requested resource is already held: a no-op, with no history
 			// row to replay as a change.
 			return nil, nil
+		}
+		if leaseMode(*lease) == ModeLock {
+			for _, resource := range missing {
+				if st.Policy.capacity(resource) != 1 {
+					return nil, fmt.Errorf("%w: lock resource %q has capacity %d; a lock is exclusive",
+						ErrInvalidRequest, resource, st.Policy.capacity(resource))
+				}
+			}
 		}
 		if blockers := blockersForExcept(st, missing, lease.ID, now); len(blockers) > 0 {
 			return nil, &DeniedError{Blockers: blockers}
@@ -883,6 +1175,7 @@ func (c *Client) Expand(ctx context.Context, req ExpandRequest) (ExpandResult, e
 		row := Transition{
 			TS:        now,
 			Op:        "expand",
+			Mode:      modeLabel(*lease),
 			LeaseID:   lease.ID,
 			Resources: missing,
 			Remaining: resourceNames(lease.Resources),
@@ -893,11 +1186,13 @@ func (c *Client) Expand(ctx context.Context, req ExpandRequest) (ExpandResult, e
 				AcquiredAt: lease.AcquiredAt,
 				RenewedAt:  lease.RenewedAt,
 				ExpiresAt:  lease.ExpiresAt,
+				LastSeenAt: lease.LastSeenAt,
+				SuspectAt:  lease.SuspectAt,
 				TTLSeconds: lease.TTLSeconds,
 			},
 			Fence: fences,
 		}
-		return []Transition{addTransition(st, from, row)}, nil
+		return append(rows, addTransition(st, from, row)), nil
 	})
 	if err != nil {
 		return ExpandResult{}, err
@@ -942,6 +1237,7 @@ func (c *Client) Verify(ctx context.Context, req VerifyRequest) (VerifyResult, e
 	}
 	view := leaseView(*lease, now)
 	result.Lease = &view
+	result.Suspect = view.Suspect
 	if view.Expired {
 		result.Reason = "lease expired"
 		return result, nil
@@ -1162,6 +1458,15 @@ func (c *Client) Explain(ctx context.Context, leaseID string) (Explanation, erro
 	if lease := st.lease(leaseID); lease != nil {
 		view := leaseView(*lease, now)
 		exp.Lease = &view
+		if leaseMode(*lease) == ModeLock {
+			exp.Reclaim = &ReclaimView{Allowed: true, Evidence: evidenceKinds()}
+			if view.Suspect {
+				exp.Reclaim.Reason = "lock is suspect; proof of the holder's death may break it"
+			} else {
+				exp.Reclaim.Evidence = []string{EvidenceOperator}
+				exp.Reclaim.Reason = "the holder is live; only a named operator decision may break it"
+			}
+		}
 	}
 	rows, _, findings, err := c.readAllHistory()
 	if err != nil {
@@ -1203,6 +1508,12 @@ func (c *Client) Doctor(ctx context.Context, req DoctorOptions) (DoctorReport, e
 	report.StateSeq = st.Seq
 	report.Leases = len(st.Leases)
 	for _, lease := range st.Leases {
+		if leaseMode(lease) == ModeLock {
+			if leaseView(lease, now).Suspect {
+				report.Suspect++
+			}
+			continue
+		}
 		if !lease.ExpiresAt.After(now) {
 			report.Expired++
 		}
@@ -1339,6 +1650,12 @@ func (c *Client) evictExpired(st *State, from string, now time.Time, detector Ho
 	var rows []Transition
 	kept := st.Leases[:0]
 	for _, lease := range st.Leases {
+		if leaseMode(lease) == ModeLock {
+			// A lock is never freed by time. Its suspect transition is recorded
+			// by observeLocks; the row itself stays until release or break.
+			kept = append(kept, lease)
+			continue
+		}
 		if lease.ExpiresAt.After(now) {
 			kept = append(kept, lease)
 			continue
@@ -1372,6 +1689,39 @@ func (c *Client) evictExpired(st *State, from string, now time.Time, detector Ho
 	return rows
 }
 
+// observeLocks marks a lock suspect once its heartbeat window has passed and
+// records the transition. A suspect lock keeps blocking: time never frees it.
+func (c *Client) observeLocks(st *State, from string, now time.Time) []Transition {
+	var rows []Transition
+	for i := range st.Leases {
+		lease := &st.Leases[i]
+		if leaseMode(*lease) != ModeLock || lease.Status != "held" || lease.SuspectAt.After(now) {
+			continue
+		}
+		lease.Status = "suspect"
+		holder := lease.Holder
+		row := Transition{
+			TS:        now,
+			Op:        "suspect",
+			Mode:      ModeLock,
+			LeaseID:   lease.ID,
+			Resources: resourceNames(lease.Resources),
+			Holder:    &holder,
+			Purpose:   lease.Purpose,
+			Labels:    lease.Labels,
+			Timing: Timing{
+				AcquiredAt: lease.AcquiredAt,
+				LastSeenAt: lease.LastSeenAt,
+				SuspectAt:  lease.SuspectAt,
+			},
+			Fence: fencesFor(lease.Resources),
+			By:    &By{Producer: "kudu-observer", Process: c.process()},
+		}
+		rows = append(rows, addTransition(st, from, row))
+	}
+	return rows
+}
+
 func blockersFor(st *State, resources []string, now time.Time) []Blocker {
 	return blockersForExcept(st, resources, "", now)
 }
@@ -1386,7 +1736,7 @@ func blockersForExcept(st *State, resources []string, exceptLeaseID string, now 
 	for _, resource := range resources {
 		active := 0
 		for _, lease := range st.Leases {
-			if lease.ID == exceptLeaseID || !lease.ExpiresAt.After(now) {
+			if lease.ID == exceptLeaseID || !leaseBlocks(lease, now) {
 				continue
 			}
 			grant, ok := grantFor(lease, resource)
@@ -1399,8 +1749,11 @@ func blockersForExcept(st *State, resources []string, exceptLeaseID string, now 
 				blockers = append(blockers, Blocker{
 					Resource:  resource,
 					LeaseID:   lease.ID,
+					Mode:      leaseMode(lease),
+					Status:    lease.Status,
 					Holder:    lease.Holder,
 					ExpiresAt: lease.ExpiresAt,
+					SuspectAt: lease.SuspectAt,
 					Fence:     grant.Fence,
 				})
 			}
@@ -1435,6 +1788,33 @@ func leaseTTLSeconds(ttl time.Duration) (int, error) {
 		seconds++
 	}
 	return seconds, nil
+}
+
+func normalizeMode(mode string) (string, error) {
+	switch strings.TrimSpace(mode) {
+	case "", ModeLease:
+		return ModeLease, nil
+	case ModeLock:
+		return ModeLock, nil
+	default:
+		return "", fmt.Errorf("%w: mode must be %q or %q", ErrInvalidRequest, ModeLease, ModeLock)
+	}
+}
+
+func normalizeEvidence(evidence Evidence) (Evidence, error) {
+	evidence.Kind = strings.TrimSpace(evidence.Kind)
+	if !validEvidenceKind(evidence.Kind) {
+		return Evidence{}, fmt.Errorf("%w: evidence kind %q is not one of %s",
+			ErrInvalidRequest, evidence.Kind, strings.Join(evidenceKinds(), ", "))
+	}
+	if err := validateText("evidence detail", evidence.Detail, MaxEvidenceBytes); err != nil {
+		return Evidence{}, err
+	}
+	return evidence, nil
+}
+
+func byFor(holder Holder, reason string) *By {
+	return &By{Producer: holder.Producer, Subject: holder.Subject, Reason: reason, Process: holder.Process}
 }
 
 func elapsedMillis(end, start time.Time) int64 {

@@ -23,6 +23,21 @@ const (
 	// MaxTTLSeconds is the longest accepted lease lifetime per renewal.
 	MaxTTLSeconds = 3600
 
+	// ModeLease is the default claim: its lifetime is bounded by ExpiresAt and
+	// an expired lease no longer blocks.
+	ModeLease = "lease"
+	// ModeLock is a claim held until released or broken: time only makes it
+	// suspect, never free.
+	ModeLock = "lock"
+
+	// DefaultSuspectAfter is how long a lock may go unheard before it is
+	// suspect. A suspect lock still blocks; only evidence can break it.
+	DefaultSuspectAfter = 15 * time.Minute
+	// MinSuspectAfter is the shortest accepted suspect window.
+	MinSuspectAfter = time.Minute
+	// MaxSuspectAfter is the longest accepted suspect window per heartbeat.
+	MaxSuspectAfter = 24 * time.Hour
+
 	// RecentLimit bounds the transition window kept in the live document.
 	RecentLimit = 256
 	// MaxResources bounds the number of resources one lease may name.
@@ -35,6 +50,18 @@ const (
 	MaxIdentityBytes = 1024
 	// MaxLabelsBytes bounds the opaque label map of one holder.
 	MaxLabelsBytes = 8192
+	// MaxEvidenceBytes bounds the free-form detail on a break.
+	MaxEvidenceBytes = 2048
+)
+
+// Evidence kinds accepted by Break and Reclaim. Only proof of the holder's
+// death may break a lock automatically; an operator decision is the one
+// deliberate exception. Time passing is not evidence.
+const (
+	EvidenceProcessGone   = "process-gone"
+	EvidenceBootChanged   = "boot-changed"
+	EvidenceHolderStopped = "holder-stopped"
+	EvidenceOperator      = "operator"
 )
 
 // Process is the operating-system identity of a caller, recorded at the time
@@ -108,6 +135,13 @@ type Lease struct {
 	ExpiresAt    time.Time         `json:"expiresAt"`
 	TTLSeconds   int               `json:"ttlSeconds"`
 	RenewalCount uint64            `json:"renewalCount"`
+	// Mode is empty for a lease written before modes existed, and reads as
+	// ModeLease. A lock carries ModeLock and uses the suspect window instead of
+	// ExpiresAt.
+	Mode                string    `json:"mode,omitempty"`
+	SuspectAfterSeconds int       `json:"suspectAfterSeconds,omitempty"`
+	LastSeenAt          time.Time `json:"lastSeenAt,omitzero"`
+	SuspectAt           time.Time `json:"suspectAt,omitzero"`
 }
 
 // Timing is the recorded schedule of one transition.
@@ -116,6 +150,8 @@ type Timing struct {
 	AcquiredAt   time.Time `json:"acquiredAt,omitzero"`
 	RenewedAt    time.Time `json:"renewedAt,omitzero"`
 	ExpiresAt    time.Time `json:"expiresAt,omitzero"`
+	LastSeenAt   time.Time `json:"lastSeenAt,omitzero"`
+	SuspectAt    time.Time `json:"suspectAt,omitzero"`
 	ReleasedAt   time.Time `json:"releasedAt,omitzero"`
 	TTLSeconds   int       `json:"ttlSeconds,omitempty"`
 	WaitedMillis int64     `json:"waitedMillis,omitempty"`
@@ -131,12 +167,13 @@ type StateRef struct {
 }
 
 // Transition is one history row. Op is one of genesis, acquire, renew,
-// release, shrink or expire.
+// release, shrink, expire, suspect or break.
 type Transition struct {
 	Format    string            `json:"format"`
 	Seq       uint64            `json:"seq"`
 	TS        time.Time         `json:"ts"`
 	Op        string            `json:"op"`
+	Mode      string            `json:"mode,omitempty"`
 	LeaseID   string            `json:"leaseId,omitempty"`
 	Resources []string          `json:"resources,omitempty"`
 	Remaining []string          `json:"remaining,omitempty"`
@@ -147,6 +184,7 @@ type Transition struct {
 	StateRef  StateRef          `json:"state,omitzero"`
 	Fence     Fences            `json:"fence,omitempty"`
 	By        *By               `json:"by,omitempty"`
+	Evidence  *Evidence         `json:"evidence,omitempty"`
 }
 
 // Policy bounds lifetimes and sets per-resource capacity.
@@ -185,6 +223,7 @@ type LeaseView struct {
 	Lease
 	Valid            bool  `json:"valid"`
 	Expired          bool  `json:"expired"`
+	Suspect          bool  `json:"suspect,omitempty"`
 	RemainingSeconds int64 `json:"remainingSeconds"`
 }
 
@@ -201,10 +240,13 @@ type Status struct {
 }
 
 // VerifyResult answers whether a lease currently holds the requested resources.
-// A negative result is not an error.
+// A negative result is not an error. Suspect is true for a lock that has gone
+// unheard past its window: it still holds, but the holder must renew before
+// writing.
 type VerifyResult struct {
 	LeaseID   string     `json:"leaseId"`
 	Verified  bool       `json:"verified"`
+	Suspect   bool       `json:"suspect,omitempty"`
 	Reason    string     `json:"reason,omitempty"`
 	Lease     *LeaseView `json:"lease,omitempty"`
 	CheckedAt time.Time  `json:"checkedAt"`
@@ -236,15 +278,25 @@ type DoctorReport struct {
 	StateSeq uint64        `json:"stateSeq,omitempty"`
 	Leases   int           `json:"leases"`
 	Expired  int           `json:"expired"`
+	Suspect  int           `json:"suspect,omitempty"`
 	History  []HistoryFile `json:"history,omitempty"`
 	Missing  []uint64      `json:"missingSeqs,omitempty"`
 	Fixed    int           `json:"fixed,omitempty"`
 	Findings []string      `json:"findings,omitempty"`
 }
 
+// ReclaimView says whether a lease may be reclaimed and what evidence would be
+// accepted. It is derived, never stored.
+type ReclaimView struct {
+	Allowed  bool     `json:"allowed"`
+	Evidence []string `json:"evidence,omitempty"`
+	Reason   string   `json:"reason,omitempty"`
+}
+
 // Explanation is one lease's full recorded lifecycle.
 type Explanation struct {
 	LeaseID     string       `json:"leaseId"`
 	Lease       *LeaseView   `json:"lease,omitempty"`
+	Reclaim     *ReclaimView `json:"reclaim,omitempty"`
 	Transitions []Transition `json:"transitions"`
 }

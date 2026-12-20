@@ -23,7 +23,7 @@ func testClient(t *testing.T) (*Client, *fakeBackend, *time.Time) {
 	fake := newFakeBackend()
 	client := New(fake, Options{
 		Now:        func() time.Time { return *clock },
-		Process:    Process{Host: "alpha-host", PID: 4242, UID: 1000, GID: 1000},
+		Process:    Process{Host: "alpha-host", PID: 4242, UID: 1000, GID: 1000, BootID: "boot-test"},
 		MaxRetries: 5,
 		RetryDelay: time.Millisecond,
 	})

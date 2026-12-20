@@ -43,14 +43,23 @@ var (
 	ErrHistory = errors.New("kudu: history error")
 	// ErrDenied classifies a refused acquisition.
 	ErrDenied = errors.New("kudu: resources are held")
+	// ErrReclaim classifies a refused reclaim: the named lease is absent, is not
+	// the blocker, or is not suspect.
+	ErrReclaim = errors.New("kudu: reclaim refused")
+	// ErrLockNotSuspect reports a lock that has not gone suspect and so may only
+	// be broken by an operator decision.
+	ErrLockNotSuspect = errors.New("kudu: lock is not suspect")
 )
 
 // Blocker names one lease that prevents an acquisition.
 type Blocker struct {
 	Resource  string    `json:"resource"`
 	LeaseID   string    `json:"leaseId"`
+	Mode      string    `json:"mode,omitempty"`
+	Status    string    `json:"status,omitempty"`
 	Holder    Holder    `json:"holder"`
-	ExpiresAt time.Time `json:"expiresAt"`
+	ExpiresAt time.Time `json:"expiresAt,omitzero"`
+	SuspectAt time.Time `json:"suspectAt,omitzero"`
 	Fence     uint64    `json:"fence"`
 }
 
@@ -68,6 +77,15 @@ func (e *DeniedError) Error() string {
 		who := b.Holder.Producer
 		if who == "" {
 			who = "unknown producer"
+		}
+		if b.Mode == ModeLock {
+			when := "heartbeat due " + b.SuspectAt.UTC().Format(time.RFC3339)
+			if b.Status == "suspect" {
+				when = "suspect since " + b.SuspectAt.UTC().Format(time.RFC3339)
+			}
+			parts = append(parts, fmt.Sprintf("%s held by %s (lock %s, %s, fence %d)",
+				b.Resource, who, b.LeaseID, when, b.Fence))
+			continue
 		}
 		parts = append(parts, fmt.Sprintf("%s held by %s (lease %s, expires %s, fence %d)",
 			b.Resource, who, b.LeaseID, b.ExpiresAt.UTC().Format(time.RFC3339), b.Fence))

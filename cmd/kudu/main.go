@@ -53,6 +53,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdRenew(ctx, args[1:], stdout, stderr)
 	case "release":
 		return cmdRelease(ctx, args[1:], stdout, stderr)
+	case "break":
+		return cmdBreak(ctx, args[1:], stdout, stderr)
 	case "shrink":
 		return cmdShrink(ctx, args[1:], stdout, stderr)
 	case "expand":
@@ -79,10 +81,11 @@ func usage(w io.Writer) {
 
 Commands:
   init      create the lease directory and document
-  acquire   acquire a lease over one or more resources
-  renew     extend a held lease
-  release   release a held lease
-  shrink    drop resources from a held lease
+  acquire   acquire a lease or lock over one or more resources
+  renew     extend a lease or send a lock heartbeat
+  release   release a held claim
+  break     break a lock with evidence, without acquiring it
+  shrink    drop resources from a held claim
   expand    add resources to a held lease
   verify    check whether a lease currently holds resources
   status    show current leases
@@ -138,7 +141,9 @@ func exitCode(err error) int {
 		return 0
 	case errors.Is(err, flag.ErrHelp):
 		return 0
-	case errors.Is(err, kudu.ErrDenied):
+	case errors.Is(err, kudu.ErrDenied),
+		errors.Is(err, kudu.ErrReclaim),
+		errors.Is(err, kudu.ErrLockNotSuspect):
 		return 3
 	case errors.Is(err, kudu.ErrLeaseNotFound),
 		errors.Is(err, kudu.ErrLeaseExpired),
@@ -259,7 +264,12 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	root := addRoot(fs)
 	var resources stringList
 	fs.Var(&resources, "resource", "resource name (repeatable)")
-	ttl := fs.Duration("ttl", 15*time.Minute, "lease lifetime")
+	ttl := fs.Duration("ttl", 0, "lease lifetime (default 15m; leases only)")
+	mode := fs.String("mode", "", "claim mode: lease or lock (default lease)")
+	suspectAfter := fs.Duration("suspect-after", 0, "lock heartbeat window (default 15m; locks only)")
+	reclaimID := fs.String("reclaim", "", "suspect lock id to break and replace (lock mode only)")
+	evidenceKind := fs.String("evidence-kind", "", "reclaim evidence: process-gone, boot-changed, holder-stopped (operator is refused; use break)")
+	evidenceDetail := fs.String("evidence-detail", "", "reclaim evidence detail")
 	producer := fs.String("producer", "", "opaque caller identity (required)")
 	subject := fs.String("subject", "", "opaque subject")
 	runID := fs.String("run", "", "opaque run identity")
@@ -280,9 +290,11 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	if err != nil {
 		return fail(stderr, err)
 	}
-	grant, err := client.Acquire(ctx, kudu.AcquireRequest{
-		Resources: resources,
-		TTL:       *ttl,
+	request := kudu.AcquireRequest{
+		Resources:    resources,
+		Mode:         *mode,
+		TTL:          *ttl,
+		SuspectAfter: *suspectAfter,
 		Holder: kudu.HolderInput{
 			Producer: *producer,
 			Subject:  *subject,
@@ -291,7 +303,14 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			Labels:   parsedLabels,
 		},
 		Purpose: *purpose,
-	})
+	}
+	if *reclaimID != "" {
+		request.Reclaim = &kudu.Reclaim{
+			LeaseID:  *reclaimID,
+			Evidence: kudu.Evidence{Kind: *evidenceKind, Detail: *evidenceDetail},
+		}
+	}
+	grant, err := client.Acquire(ctx, request)
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -404,6 +423,46 @@ func cmdRelease(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	return 0
 }
 
+func cmdBreak(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("break", stderr)
+	root := addRoot(fs)
+	leaseID := fs.String("lease", "", "lock id")
+	kind := fs.String("evidence-kind", "", "process-gone, boot-changed, holder-stopped, or operator")
+	detail := fs.String("evidence-detail", "", "evidence detail")
+	producer := fs.String("producer", "", "actor identity (required)")
+	subject := fs.String("subject", "", "opaque actor subject")
+	reason := fs.String("reason", "", "why the lock was broken")
+	jsonOut := fs.Bool("json", false, "print JSON")
+	if err := fs.Parse(args); err != nil {
+		return exitCode(err)
+	}
+	client, err := openClient(*root)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	result, err := client.Break(ctx, kudu.BreakRequest{
+		LeaseID:  *leaseID,
+		Evidence: kudu.Evidence{Kind: *kind, Detail: *detail},
+		By:       kudu.HolderInput{Producer: *producer, Subject: *subject},
+		Reason:   *reason,
+	})
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if result.HistoryError != "" {
+		fmt.Fprintf(stderr, "kudu: warning: history append failed: %s\n", result.HistoryError)
+	}
+	if *jsonOut {
+		if err := printJSON(stdout, result); err != nil {
+			return fail(stderr, err)
+		}
+		return 0
+	}
+	fmt.Fprintf(stdout, "lock %s broken with %s evidence after %s\n",
+		result.Lease.ID, *kind, time.Duration(result.HoldMillis)*time.Millisecond)
+	return 0
+}
+
 func cmdShrink(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("shrink", stderr)
 	root := addRoot(fs)
@@ -510,10 +569,14 @@ func cmdVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int
 			return fail(stderr, err)
 		}
 	} else if result.Verified {
+		detail := ""
+		if result.Suspect {
+			detail = " (suspect: renew before writing)"
+		}
 		if len(resources) == 0 {
-			fmt.Fprintf(stdout, "verified: lease %s is held\n", result.LeaseID)
+			fmt.Fprintf(stdout, "verified: lease %s is held%s\n", result.LeaseID, detail)
 		} else {
-			fmt.Fprintf(stdout, "verified: lease %s holds %s\n", result.LeaseID, strings.Join(resources, ", "))
+			fmt.Fprintf(stdout, "verified: lease %s holds %s%s\n", result.LeaseID, strings.Join(resources, ", "), detail)
 		}
 	} else {
 		fmt.Fprintf(stdout, "not verified: %s\n", result.Reason)
@@ -554,14 +617,21 @@ func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return 0
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "LEASE\tRESOURCES\tPRODUCER\tSUBJECT\tHOST\tPID\tACQUIRED\tEXPIRES\tSTATE")
+	fmt.Fprintln(tw, "LEASE\tMODE\tRESOURCES\tPRODUCER\tSUBJECT\tHOST\tPID\tACQUIRED\tEXPIRES\tSUSPECT_AT\tSTATE")
 	for _, lease := range status.Leases {
 		state := "held"
 		if lease.Expired {
 			state = "expired"
+		} else if lease.Suspect {
+			state = "suspect"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+		mode := lease.Mode
+		if mode == "" {
+			mode = kudu.ModeLease
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
 			lease.ID,
+			mode,
 			strings.Join(grantResources(lease.Resources), ","),
 			lease.Holder.Producer,
 			lease.Holder.Subject,
@@ -569,6 +639,7 @@ func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 			lease.Holder.Process.PID,
 			formatTime(lease.AcquiredAt),
 			formatTime(lease.ExpiresAt),
+			formatTime(lease.SuspectAt),
 			state,
 		)
 	}
@@ -709,8 +780,14 @@ func cmdExplain(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			state := "held"
 			if explanation.Lease.Expired {
 				state = "expired"
+			} else if explanation.Lease.Suspect {
+				state = "suspect"
 			}
 			fmt.Fprintf(stdout, "state: %s\n", state)
+			if explanation.Lease.Mode == kudu.ModeLock {
+				fmt.Fprintf(stdout, "lock: heartbeat due %s, last seen %s\n",
+					formatTime(explanation.Lease.SuspectAt), formatTime(explanation.Lease.LastSeenAt))
+			}
 			fmt.Fprintf(stdout, "holder: producer=%s subject=%s run=%s instance=%s\n",
 				explanation.Lease.Holder.Producer,
 				explanation.Lease.Holder.Subject,
@@ -726,6 +803,13 @@ func cmdExplain(ctx context.Context, args []string, stdout, stderr io.Writer) in
 				explanation.Lease.Holder.Process.BootID,
 				explanation.Lease.Holder.Process.StartTicks,
 			)
+			if explanation.Reclaim != nil {
+				fmt.Fprintf(stdout, "reclaim: allowed=%v evidence=%s — %s\n",
+					explanation.Reclaim.Allowed,
+					strings.Join(explanation.Reclaim.Evidence, ","),
+					explanation.Reclaim.Reason,
+				)
+			}
 		}
 		fmt.Fprintln(stdout, "transitions:")
 		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
@@ -771,7 +855,7 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		}
 	} else {
 		fmt.Fprintf(stdout, "state sequence: %d\n", report.StateSeq)
-		fmt.Fprintf(stdout, "leases: %d (%d expired)\n", report.Leases, report.Expired)
+		fmt.Fprintf(stdout, "leases: %d (%d expired, %d suspect)\n", report.Leases, report.Expired, report.Suspect)
 		fmt.Fprintf(stdout, "history files: %d\n", len(report.History))
 		if report.Fixed > 0 {
 			fmt.Fprintf(stdout, "fixed: %d\n", report.Fixed)
