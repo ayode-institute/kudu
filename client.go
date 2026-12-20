@@ -622,8 +622,9 @@ func (c *Client) Acquire(ctx context.Context, req AcquireRequest) (Grant, error)
 			if leaseMode(*target) != ModeLock {
 				return rows, fmt.Errorf("%w: %s is a lease, not a lock", ErrReclaim, req.Reclaim.LeaseID)
 			}
-			if target.Status != "suspect" {
-				return rows, fmt.Errorf("%w: %s is %s; only a suspect lock may be reclaimed",
+			verified := verifyEvidence(reclaim.Kind, target.Holder.Process, c.process())
+			if target.Status != "suspect" && !verified {
+				return rows, fmt.Errorf("%w: %s is %s and the evidence is not verified; only a suspect lock or verified proof may be reclaimed",
 					ErrLockNotSuspect, req.Reclaim.LeaseID, target.Status)
 			}
 			blocked := false
@@ -647,7 +648,7 @@ func (c *Client) Acquire(ctx context.Context, req AcquireRequest) (Grant, error)
 			if removed == nil {
 				return rows, fmt.Errorf("%w: %s is not held", ErrReclaim, req.Reclaim.LeaseID)
 			}
-			evidence.Verified = verifyEvidence(evidence.Kind, removed.Holder.Process, c.process())
+			evidence.Verified = verified
 			row := Transition{
 				TS:        now,
 				Op:        "break",
@@ -1463,8 +1464,8 @@ func (c *Client) Explain(ctx context.Context, leaseID string) (Explanation, erro
 			if view.Suspect {
 				exp.Reclaim.Reason = "lock is suspect; proof of the holder's death may break it"
 			} else {
-				exp.Reclaim.Evidence = []string{EvidenceOperator}
-				exp.Reclaim.Reason = "the holder is live; only a named operator decision may break it"
+				exp.Reclaim.Evidence = []string{EvidenceProcessGone, EvidenceBootChanged}
+				exp.Reclaim.Reason = "the holder is not suspect; a reclaim needs verified process-gone or boot-changed proof, and an operator may break it"
 			}
 		}
 	}

@@ -46,8 +46,8 @@ var (
 	// ErrReclaim classifies a refused reclaim: the named lease is absent, is not
 	// the blocker, or is not suspect.
 	ErrReclaim = errors.New("kudu: reclaim refused")
-	// ErrLockNotSuspect reports a lock that has not gone suspect and so may only
-	// be broken by an operator decision.
+	// ErrLockNotSuspect reports a held lock whose evidence Kudu could not verify,
+	// so it may be reclaimed only after its window or broken by an operator.
 	ErrLockNotSuspect = errors.New("kudu: lock is not suspect")
 )
 
