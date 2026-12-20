@@ -69,6 +69,25 @@ A lease has a **time to live**. The holder renews it before it expires. An
 expired lease is treated as free by the next acquisition, which removes it in
 the same commit. This version has no scheduled reaper and no wait queue.
 
+A **lock** is the other mode of the same claim. It is bounded by its holder, not
+by time: it stays held until released or broken. Time only makes it **suspect**.
+A suspect lock still blocks every acquirer. Only proof of the holder's death may
+break it:
+
+| Evidence | Meaning |
+|---|---|
+| `process-gone` | same host and boot, the holder's PID is absent |
+| `boot-changed` | same host, a different boot ID |
+| `holder-stopped` | the holder's own liveness record says stopped |
+| `operator` | a named human decision |
+
+Time passing is **not** evidence, and neither is unreachability: a partition
+must not let a live writer lose its lock. `process-gone` and `boot-changed` are
+verified by Kudu when the holder is on the same host; evidence from another
+host is recorded as an attestation with `verified: false`, not rejected. A lock
+is exclusive, so every resource it names must have capacity 1. It records
+`suspectAfterSeconds`, `lastSeenAt` and `suspectAt` instead of `expiresAt`.
+
 ## Requirements
 
 - Linux.
@@ -220,6 +239,20 @@ whole on every transition.
 - `writer` identifies the process that committed the document, not necessarily
   the holder.
 
+A lock row has no `expiresAt` or `ttlSeconds`. It carries:
+
+```json
+"mode": "lock",
+"status": "suspect",
+"suspectAfterSeconds": 900,
+"lastSeenAt": "2026-12-11T12:00:00Z",
+"suspectAt": "2026-12-11T12:15:00Z"
+```
+
+`status` is `held` while the heartbeat is current and `suspect` once the window
+has passed. A read computes the current state from `suspectAt`; the persisted
+row is marked on the next mutation.
+
 The document is read and validated on every operation. A document whose format
 is unknown, whose leases exceed capacity, whose fences move backwards, or whose
 recent window disagrees with its sequence is refused as corrupt rather than
@@ -307,6 +340,12 @@ Every history row has this shape:
 | `shrink` | named resources were dropped from a lease |
 | `expand` | named resources were added to a held lease |
 | `expire` | an expired lease was removed by an acquisition |
+| `suspect` | a lock's heartbeat window passed; it still blocks |
+| `break` | a lock was broken with evidence and removed |
+
+A `break` row carries `evidence` and names the breaker in `by`; a `suspect` row
+names the observer in `by` and keeps the holder in `holder`. `mode` is `lock` on
+lock rows and absent on lease rows.
 
 `state.fromVersion` and `state.toVersion` name the content versions of the
 document before and after the commit. `state.seq` is the document sequence the
@@ -324,9 +363,10 @@ the added names in `resources`; both list the retained names in `remaining`.
 | Command | Purpose |
 |---|---|
 | `kudu init` | create `_leases` and the genesis document; refuses to overwrite |
-| `kudu acquire` | acquire one lease over a resource set |
-| `kudu renew` | extend a lease using its holder token |
-| `kudu release` | end a lease using its holder token |
+| `kudu acquire` | acquire one lease or lock over a resource set |
+| `kudu renew` | extend a lease, or send a lock heartbeat, using its holder token |
+| `kudu release` | end a claim using its holder token |
+| `kudu break` | break a lock with evidence, without acquiring it |
 | `kudu shrink` | drop named resources from a lease using its holder token |
 | `kudu expand` | add named resources to a lease using its holder token |
 | `kudu verify` | report whether a lease currently holds the named resources |
@@ -341,6 +381,19 @@ Common flags:
 - `--json` prints a stable JSON result.
 - `--token-file PATH` writes (on acquire) or reads (on renew, release, shrink,
   expand) the holder token. Tokens are not accepted on the command line.
+
+Lock flags:
+
+- `--mode lock` selects lock semantics; the default is `lease`.
+- `--suspect-after DURATION` sets the heartbeat window (default 15m, bounds 1m
+  to 24h). It is refused in lease mode.
+- `--reclaim LEASE_ID` asks to break the named suspect lock and acquire in one
+  commit. `--evidence-kind` and `--evidence-detail` carry the proof. Reclaim is
+  proof-only: `operator` evidence is refused there; use `kudu break` for a named
+  operator decision.
+- `kudu break --lease ID --evidence-kind KIND --evidence-detail TEXT
+  --producer ACTOR [--reason TEXT]` breaks a lock without acquiring it. A held
+  lock requires `--evidence-kind operator`; a suspect lock accepts any kind.
 
 `kudu init` creates `_leases`; if the directory already exists without a
 document, it refuses and requires an operator to resolve the partial state.
@@ -369,7 +422,8 @@ Consequences:
   is granted in one commit; there is no partial hold and no lock-ordering
   deadlock.
 - **Exactly one caller wins a contended resource.** The others receive a
-  `DeniedError` naming each blocking lease, its holder, expiry and fence.
+  `DeniedError` naming each blocking claim, its holder, deadline (or suspect
+  time) and fence.
 - **The document is not held open for the life of a lease.** A lease is a
   record; only a read or a commit touches the file, for milliseconds.
 - **History is a copy, not the authority.** The document write is authoritative;
@@ -407,8 +461,8 @@ stored. `renew` and `release` compare the presented token in constant time;
 | `0` | success |
 | `1` | unexpected error or doctor findings |
 | `2` | usage error, invalid request or invalid resource |
-| `3` | acquisition denied because resources are held |
-| `4` | lease not found, expired, or holder token mismatch |
+| `3` | acquisition or reclaim denied because resources are held |
+| `4` | claim not found (lease expired, or lock released or broken), or holder token mismatch |
 | `5` | store unobservable, corrupt, contended, or not a mount |
 | `6` | initialization conflict |
 
@@ -419,7 +473,10 @@ unreadable store exits `5`. The JSON result is printed in all three cases.
 
 - **Advisory.** Kudu coordinates cooperating callers. It cannot stop an
   uncooperative process from touching a resource or rewriting the mount.
-  Enforcement belongs to the application that performs the protected work.
+  Enforcement belongs to the application that performs the protected work. A
+  lock is only as strong as the holder's admission check: the holder must call
+  `Verify` before writing and stop when the lock is no longer valid. Kudu
+  cannot stop a paused process that resumes after its lock was broken.
 - **Single-user mount.** Sassaby mounts are restricted to the mounting user.
   Every process that user runs can read the document; the holder token prevents
   accidental renewal or release by another caller, not deliberate tampering.
@@ -429,8 +486,9 @@ unreadable store exits `5`. The JSON result is printed in all three cases.
   operator action.
 - **No scheduled reaping.** This version does not run a reaper and offers no
   manual sweep command. An expired lease is reported as expired and is removed
-  by the next acquisition's commit. No wait queue exists; a denied caller
-  decides whether to retry.
+  by the next acquisition's commit. A lock is never removed by time: it is
+  released by its holder or broken with evidence. No wait queue exists; a denied
+  caller decides whether to retry.
 - **No daemon.** Every caller uses the library or command line tool directly.
   The mounted store is the rendezvous; there is no service to keep alive.
 - **Clock skew.** Timestamps are stamped by the committing process. `seq` is

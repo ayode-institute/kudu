@@ -78,3 +78,29 @@ func validProcess(p Process) error {
 	}
 	return nil
 }
+
+// verifyEvidence checks the proof Kudu can check itself. Only same-host
+// evidence is verifiable: a different host is an attestation, recorded and not
+// rejected. A live holder with a reused PID is not gone; a different boot is.
+func verifyEvidence(kind string, holder, self Process) bool {
+	switch kind {
+	case EvidenceBootChanged:
+		return holder.Host != "" && holder.Host == self.Host &&
+			holder.BootID != "" && self.BootID != "" && holder.BootID != self.BootID
+	case EvidenceProcessGone:
+		if holder.Host == "" || holder.Host != self.Host ||
+			holder.BootID == "" || holder.BootID != self.BootID || holder.StartTicks == 0 {
+			return false
+		}
+		proc := filepath.Join("/proc", strconv.Itoa(holder.PID))
+		if _, err := os.Stat(proc); err != nil {
+			return os.IsNotExist(err)
+		}
+		ticks, err := startTicks(filepath.Join(proc, "stat"))
+		if err != nil {
+			return false
+		}
+		return ticks != holder.StartTicks
+	}
+	return false
+}
