@@ -24,9 +24,8 @@ began, how long it lasted, and why it ended.
 
 *A greater kudu (Tragelaphus strepsiceros) in Kruger National Park, South Africa. Photograph: Charles J. Sharp, CC BY-SA 4.0, via [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Greater_kudu_%28Tragelaphus_strepsiceros%29_male_Kruger.jpg).*
 
-**Status: initial implementation.** The library, command line tool and tests
-implement the contract below. Read [Limits](#limits) before relying on it for
-valuable work.
+**Status: pre-1.0.** The library, command line tool and tests implement the
+contract below. Read [Limits](#limits) before relying on it for valuable work.
 
 ## Contents
 
@@ -34,9 +33,11 @@ valuable work.
 - [Requirements](#requirements)
 - [Build and install](#build-and-install)
 - [Quick start](#quick-start)
+- [Library](#library)
 - [The lease document](#the-lease-document)
 - [History](#history)
 - [Transitions](#transitions)
+- [The lease id is a capability](#the-lease-id-is-a-capability)
 - [Commands](#commands)
 - [Atomicity and contention](#atomicity-and-contention)
 - [Recorded identity](#recorded-identity)
@@ -45,6 +46,7 @@ valuable work.
 - [Tests](#tests)
 - [Versioning and support](#versioning-and-support)
 - [License](#license)
+- [About ĀYŌDÈ](#about-āyōdè)
 
 ## Concepts
 
@@ -57,8 +59,9 @@ A **lease** is one claim over one or more resources. A lease names a
 process identity. The lease is granted all at once or not at all.
 
 A **holder token** is generated at acquisition and returned once. Only its
-SHA-256 hash is stored. Renewal and release require the token; verification does
-not. The token is the capability that proves the caller still owns the lease.
+SHA-256 hash is stored. Renewal, shrink, expansion and release require the token;
+verification does not. The token is the capability that proves the caller still
+owns the lease.
 
 A **fence** is a per-resource counter incremented on every grant of that
 resource. A later holder sees a higher fence than an earlier one, so a process
@@ -71,36 +74,36 @@ the same commit. This version has no scheduled reaper and no wait queue.
 
 A **lock** is the other mode of the same claim. It is bounded by its holder, not
 by time: it stays held until released or broken. Time only makes it **suspect**.
-A suspect lock still blocks every acquirer. Only proof of the holder's death may
-break it:
+A suspect lock still blocks every acquirer. Only proof of the holder's death, or
+a named operator decision, may break it:
 
 | Evidence | Meaning |
 |---|---|
 | `process-gone` | same host and boot, the holder's PID is absent |
 | `boot-changed` | same host, a different boot ID |
-| `holder-stopped` | the holder's own liveness record says stopped |
+| `holder-stopped` | a caller's attestation that the holder's own liveness record says stopped; Kudu reads no such record, so it is never verified |
 | `operator` | a named human decision |
 
 Time passing is **not** evidence, and neither is unreachability: a partition
 must not let a live writer lose its lock. `process-gone` and `boot-changed` are
 verified by Kudu when the holder is on the same host; evidence from another
 host is recorded as an attestation with `verified: false`, not rejected. A
-suspect lock may be reclaimed with any proof kind. A **held** lock may be
-reclaimed only when the proof is verified — a changed boot, or a PID that is
-gone or reused — so a crashed holder is recovered at once without waiting out
+suspect lock may be reclaimed with any non-operator proof kind. A **held** lock
+may be reclaimed only when the proof is verified — a changed boot, or a PID that
+is gone or reused — so a crashed holder is recovered at once without waiting out
 the window; a held lock whose proof cannot be verified waits for its window or
 an operator break. A lock is exclusive, so every resource it names must have
-capacity 1. It records `suspectAfterSeconds`, `lastSeenAt` and `suspectAt`
-instead of `expiresAt`.
+capacity 1. It records `suspectAfterSeconds`, `lastSeenAt` and `suspectAt`;
+`expiresAt` is the zero time and `ttlSeconds` is `0`.
 
 ## Requirements
 
 - Linux.
 - Go 1.26 or newer to build from source.
 - A mounted Sassaby store supporting whole-file version preconditions and the
-  append helper: `=VERSION` on a whole-file replacement and `[_count]` for one
-  appended record. Kudu operates through the mounted filesystem and does not
-  import Sassaby internals.
+  append helper: `=TOKEN` (the table's content version) on a whole-file
+  replacement and `[_count]` for one appended record. Kudu operates through the
+  mounted filesystem and does not import Sassaby internals.
 
 Kudu does not mount the store. Mount one first with Sassaby, for example:
 
@@ -154,8 +157,9 @@ kudu release --root "$HOME/store-mount" --lease lse_… \
 ```
 
 `acquire` prints the lease identifier, the resources, the per-resource fences,
-the expiry, and the holder token. Use `--token-file` to write the token to a
-new `0600` file instead of printing it. The file is never overwritten.
+the expiry (blank for a lock), and the holder token. Use `--token-file` to write
+the token to a new `0600` file instead of printing it. The file is never
+overwritten.
 
 `shrink` drops resources that are no longer needed while keeping the rest of
 the lease; dropping the last resource ends the lease. `expand` adds resources
@@ -184,9 +188,30 @@ Every command accepts `--json` for a stable machine-readable result and
 `--root` (or the `KUDU_ROOT` environment variable).
 
 `acquire --json` returns an object with `lease` (the full lease record),
-`token` (omitted when `--token-file` was used), `stateVersion`, and
-`historyError` when the daily history append failed. `verify --json` returns
-`verified`, `reason` and the lease view.
+`token` (omitted when `--token-file` was used), `stateVersion`, `historyError`
+when the daily history append failed, and `tokenFile` when `--token-file` was
+used. A failed token-file write releases the just-granted lease and fails the
+command. `verify --json` returns `verified`, `reason`, `suspect` and the lease
+view.
+
+## Library
+
+```go
+client, err := kudu.OpenSassaby(root, kudu.Options{})
+grant, err := client.Acquire(ctx, kudu.AcquireRequest{
+    Resources: []string{"alpha", "bravo"},
+    TTL:       15 * time.Minute,
+    Holder:    kudu.HolderInput{Producer: "worker-1"},
+})
+verified, err := client.Verify(ctx, kudu.VerifyRequest{
+    LeaseID:   grant.Lease.ID,
+    Resources: []string{"alpha"},
+})
+```
+
+`kudu.New(backend, options)` accepts an in-memory `Backend` for tests.
+`Options.Now`, `Options.MaxRetries` (default 20) and `Options.OnHistoryError`
+control the clock, contention retries and history failures.
 
 ## The lease document
 
@@ -201,7 +226,7 @@ whole on every transition.
   "writtenAt": "2026-12-11T12:00:00Z",
   "writer": {"service":"kudu","version":"0.1.0","host":"alpha-host","pid":4242,"uid":1000,"gid":1000},
   "policy": {"defaultCapacity":1,"minTTLSeconds":60,"maxTTLSeconds":3600},
-  "fences": {"alpha":1,"bravo":1},
+  "fences": [{"resource":"alpha","value":1},{"resource":"bravo","value":1}],
   "leases": [
     {
       "leaseId": "lse_…",
@@ -238,13 +263,17 @@ whole on every transition.
   resource unless `policy.capacity` names a different value. This version
   initializes capacity to one and does not expose a policy command.
 - `fences` persists the last grant counter for each resource ever granted.
-- `recent` is a bounded copy of the most recent transitions, used by `status`
-  and to reconcile a failed history append. The daily files remain the durable
-  history.
+- `fences`, and `policy.capacity` when it is set, are encoded as
+  `[{"resource":…,"value":…}]` entry arrays, never as JSON objects, because a
+  resource name may contain `/`.
+- `recent` is a bounded copy of the most recent transitions, used by
+  `status --recent` (`StatusRequest.IncludeRecent`) and to reconcile a failed
+  history append. The daily files remain the durable history.
 - `writer` identifies the process that committed the document, not necessarily
   the holder.
 
-A lock row has no `expiresAt` or `ttlSeconds`. It carries:
+A lock row carries `expiresAt` as the zero time and `ttlSeconds` as `0`, and
+adds:
 
 ```json
 "mode": "lock",
@@ -259,9 +288,9 @@ has passed. A read computes the current state from `suspectAt`; the persisted
 row is marked on the next mutation.
 
 The document is read and validated on every operation. A document whose format
-is unknown, whose leases exceed capacity, whose fences move backwards, or whose
-recent window disagrees with its sequence is refused as corrupt rather than
-silently repaired.
+is unknown (an unsupported state), whose leases exceed capacity, whose grants
+carry a fence ahead of its counter, or whose recent window disagrees with its
+sequence is refused (the rest as corrupt) rather than silently repaired.
 
 ## The lease id is a capability
 
@@ -270,17 +299,23 @@ random bits>` — and written with the lease in the same compare-and-swap. The
 store owns it: there is no request field that lets a caller choose one.
 
 It is the *use* capability, not the *ownership* capability. The token proves
-ownership and is required to renew, shrink or release; the id alone lets a
-process verify or read a lease, which is what a protected service needs.
+ownership and is required to renew, shrink, expand or release; the id alone lets
+a process verify or read a lease, which is what a protected service needs.
 
 - `Acquire` returns it once, beside the token.
-- `Get(id)` returns the whole node — resources with fences, holder, labels,
+- `Get(ctx, id)` returns the whole node — resources with fences, holder, labels,
   purpose and timings — for a caller that already knows the id.
-- `Verify(id, resources)` answers whether that lease currently holds them.
+- `Verify(ctx, VerifyRequest{LeaseID, Resources})` answers whether that lease
+  currently holds them. A suspect lock still verifies: `verified` is true and
+  `suspect` is true, so a holder must renew before its next write.
 - `Status` does **not** enumerate ids: a listing returns holder summaries, the
   caller's own leases (`StatusRequest.Holder`) carry their ids, and
-  `StatusRequest.IncludeIDs` returns all of them for an operator or the CLI.
-- No returned view carries `tokenHash`.
+  `StatusRequest.IncludeIDs` returns all of them for an operator. The CLI does
+  not set `IncludeIDs`, so `kudu status` shows an id only when `--lease` names
+  the lease.
+- No `LeaseView` carries `tokenHash`; the raw `Lease` returned by `Acquire`,
+  `Renew`, `Release`, `Shrink`, `Expand` and `Break` does (the hash of a token
+  the holder already has).
 
 ## History
 
@@ -313,7 +348,6 @@ Every history row has this shape:
   "op": "acquire",
   "leaseId": "lse_…",
   "resources": ["alpha","bravo"],
-  "remaining": [],
   "holder": { … },
   "purpose": "…",
   "labels": {"phase":"prepare"},
@@ -330,7 +364,7 @@ Every history row has this shape:
     "fromVersion": "…",
     "toVersion": "…"
   },
-  "fence": {"alpha":1,"bravo":1}
+  "fence": [{"resource":"alpha","value":1},{"resource":"bravo","value":1}]
 }
 ```
 
@@ -360,8 +394,10 @@ before the grant.
 
 An `expire` row names the detector in `by` and preserves the expired holder in
 `holder`. A `release`, `shrink` or `expand` row names the holder in `holder`; a
-`shrink` row lists the dropped names in `resources`, and an `expand` row lists
-the added names in `resources`; both list the retained names in `remaining`.
+`shrink` row lists the dropped names in `resources` and the kept names in
+`remaining`; an `expand` row lists the added names in `resources` and every
+resource the lease holds after the expansion, the added names included, in
+`remaining`.
 
 ## Commands
 
@@ -375,9 +411,9 @@ the added names in `resources`; both list the retained names in `remaining`.
 | `kudu shrink` | drop named resources from a lease using its holder token |
 | `kudu expand` | add named resources to a lease using its holder token |
 | `kudu verify` | report whether a lease currently holds the named resources |
-| `kudu status` | show current leases, expiries and fences |
+| `kudu status` | show current leases/locks, state and expiries (fences in `--json`) |
 | `kudu history` | show recorded transitions for a day or range |
-| `kudu explain` | show one lease's current view and full lifecycle |
+| `kudu explain` | show one lease's current view, full lifecycle and, for a lock, its reclaim evidence |
 | `kudu doctor` | check the document against the daily history |
 
 Common flags:
@@ -386,16 +422,20 @@ Common flags:
 - `--json` prints a stable JSON result.
 - `--token-file PATH` writes (on acquire) or reads (on renew, release, shrink,
   expand) the holder token. Tokens are not accepted on the command line.
+- `kudu status` accepts `--resource`, `--lease` and `--recent`; `kudu history`
+  accepts `--lease`, `--subject` and `--limit`.
+- `--ttl` is refused in lock mode; a lock heartbeat renews itself.
 
 Lock flags:
 
 - `--mode lock` selects lock semantics; the default is `lease`.
 - `--suspect-after DURATION` sets the heartbeat window (default 15m, bounds 1m
   to 24h). It is refused in lease mode.
-- `--reclaim LEASE_ID` asks to break the named suspect lock and acquire in one
-  commit. `--evidence-kind` and `--evidence-detail` carry the proof. Reclaim is
-  proof-only: `operator` evidence is refused there; use `kudu break` for a named
-  operator decision.
+- `--reclaim LEASE_ID` asks to break a suspect lock, or a held lock whose
+  evidence Kudu can verify itself, and acquire in one commit. It requires the
+  named lock to hold at least one requested resource. `--evidence-kind` and
+  `--evidence-detail` carry the proof. Reclaim is proof-only: `operator` evidence
+  is refused there; use `kudu break` for a named operator decision.
 - `kudu break --lease ID --evidence-kind KIND --evidence-detail TEXT
   --producer ACTOR [--reason TEXT]` breaks a lock without acquiring it. A held
   lock requires `--evidence-kind operator`; a suspect lock accepts any kind.
@@ -437,7 +477,8 @@ Consequences:
 
 The document uses one compare-and-swap target for all resources. Splitting it
 into one file per resource would require a multi-file transaction and would
-reintroduce partial holds; Sassaby serializes store operations in any case.
+reintroduce partial holds; Sassaby serializes mutations per table, but a
+transaction across resources would still need a cross-table commit.
 
 ## Recorded identity
 
@@ -456,23 +497,25 @@ not authenticate a caller beyond this evidence and the holder token; a caller
 that can write the mount can replace the document.
 
 The holder token is returned once and never persisted. Only its SHA-256 hash is
-stored. `renew` and `release` compare the presented token in constant time;
-`verify`, `status`, `history` and `explain` never require it.
+stored. `renew`, `release`, `shrink` and `expand` compare the presented token in
+constant time; `verify`, `status`, `history` and `explain` never require it.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | success |
-| `1` | unexpected error or doctor findings |
-| `2` | usage error, invalid request or invalid resource |
+| `1` | unexpected error or doctor findings (including a corrupt or unreadable document reported by `kudu doctor`) |
+| `2` | invalid request or invalid resource, or an unknown subcommand |
 | `3` | acquisition or reclaim denied because resources are held |
 | `4` | claim not found (lease expired, or lock released or broken), or holder token mismatch |
 | `5` | store unobservable, corrupt, contended, or not a mount |
 | `6` | initialization conflict |
 
 `verify` exits `0` for a positive result and `4` for a negative one; an
-unreadable store exits `5`. The JSON result is printed in all three cases.
+unreadable store exits `5`. The JSON result is printed for the positive and
+negative results; an unreadable store prints the error instead of JSON. A
+flag-parse error (unknown flag or malformed value) exits `1`.
 
 ## Limits
 
@@ -480,8 +523,10 @@ unreadable store exits `5`. The JSON result is printed in all three cases.
   uncooperative process from touching a resource or rewriting the mount.
   Enforcement belongs to the application that performs the protected work. A
   lock is only as strong as the holder's admission check: the holder must call
-  `Verify` before writing and stop when the lock is no longer valid. Kudu
-  cannot stop a paused process that resumes after its lock was broken.
+  `Verify` before writing and stop when the lock is no longer valid. A suspect
+  lock still verifies (`verified: true`, `suspect: true`), so a holder must renew
+  when `suspect` is set before its next write. Kudu cannot stop a paused process
+  that resumes after its lock was broken.
 - **Single-user mount.** Sassaby mounts are restricted to the mounting user.
   Every process that user runs can read the document; the holder token prevents
   accidental renewal or release by another caller, not deliberate tampering.
@@ -499,6 +544,10 @@ unreadable store exits `5`. The JSON result is printed in all three cases.
 - **Clock skew.** Timestamps are stamped by the committing process. `seq` is
   the ordering authority. Callers on different hosts should keep their clocks
   synchronized.
+- **Explicit bounds.** One claim names at most 128 resources; a resource name is
+  at most 1,024 bytes; purpose 4,096; each holder identity field 1,024; labels
+  8,192; break evidence detail 2,048. A lease TTL is 60–3,600 seconds; one
+  history query spans at most 3,660 days.
 - **History retention is manual.** Daily files are append-only and are never
   deleted automatically. Long retention is a policy of not deleting them.
 - **Linux and Sassaby only.** Kudu does not mount or create the store, and it
@@ -513,8 +562,9 @@ bash tests/check_headers.sh
 bash tests/install_test.sh
 ```
 
-A real temporary Sassaby mount is exercised when both `KUDU_FUSE_TEST=1` and a
-`sassaby` executable are available:
+A real temporary Sassaby mount is exercised when `KUDU_FUSE_TEST=1`, a `sassaby`
+executable, an accessible `/dev/fuse` and `fusermount3` are available (Linux
+only):
 
 ```sh
 KUDU_FUSE_TEST=1 SASSABY_BIN="$(command -v sassaby)" go test -race ./... -count=1
@@ -532,7 +582,9 @@ exported package is supported; this is an initial implementation with no
 long-term support series yet.
 
 Report problems against the current `main`. `SECURITY.md` describes private
-vulnerability reporting; `CONTRIBUTING.md` describes development checks.
+vulnerability reporting; `CONTRIBUTING.md` describes how to prepare a pull
+request. `make check` and `make test` (or the commands under [Tests](#tests)) are
+the development checks.
 
 ## License
 
