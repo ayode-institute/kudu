@@ -53,6 +53,16 @@ store; never remount or reinstall without a task that calls for it.
 - Apply the public MIT header as `tests/check_headers.sh` defines it, and keep
   `LICENSE` and `THIRD-PARTY-NOTICES.txt` embedded in the binary.
 
+## Code search
+
+`.puku.json` configures the curated documentation and source paths used by
+puku's semantic and hybrid search. When puku is available, use
+`puku query callers|affected|symbol|references|explain` for code-graph
+questions and `puku query lexical|exact|semantic|hybrid` for text evidence; the
+index must exist (`puku index build` or `puku index refresh`). Puku is a static
+index: verify cited files and never treat an unavailable or stale index as
+coverage.
+
 ## Out of scope
 
 Remote coordination, hosted identity, and any change that makes the lease
