@@ -262,7 +262,7 @@ type Grant struct {
 	HistoryError string `json:"historyError,omitempty"`
 }
 
-// HistoryFile describes one daily history file.
+// HistoryFile describes one flat history segment or legacy Sassaby daily table.
 type HistoryFile struct {
 	Day      string `json:"day"`
 	File     string `json:"file"`

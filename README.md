@@ -10,9 +10,12 @@ https://ayode.institute
 
 Kudu provides durable, auditable, long-held leases over named resources. A
 lease can name several resources and is granted to one caller as a single
-atomic transaction. The live lease document and one append-only history file per
-UTC day are stored as JSON Lines tables in a mounted
-[Sassaby](https://github.com/ayode-institute/sassaby) filesystem.
+atomic transaction. The live lease document (`_leases/@state`) is stored as a
+JSON Lines table in a mounted
+[Sassaby](https://github.com/ayode-institute/sassaby) filesystem. Audit history
+is written to append-only JSONL segments in a plain history directory selected
+by `--history-dir` / `KUDU_HISTORY_DIR` (or `Options.HistoryDir`); legacy
+Sassaby daily history tables remain readable for compatibility.
 
 Kudu records, for every transition, the caller's opaque identity, the operating
 system process that made the claim, the resources involved, the exact state
@@ -100,19 +103,24 @@ capacity 1. It records `suspectAfterSeconds`, `lastSeenAt` and `suspectAt`;
 
 - Linux.
 - Go 1.26 or newer to build from source.
-- A mounted Sassaby store supporting whole-file version preconditions and the
-  append helper: `=TOKEN` (the table's content version) on a whole-file
-  replacement and `[_count]` for one appended record. Kudu operates through the
-  mounted filesystem and does not import Sassaby internals.
+- A mounted Sassaby store supporting whole-file version preconditions:
+  `=TOKEN` (the table's content version) on a whole-file replacement. Kudu
+  operates through the mounted filesystem and does not import Sassaby internals.
+- A writable directory for append-only flat history segments (`--history-dir`,
+  `KUDU_HISTORY_DIR` or `Options.HistoryDir`). If none is configured, Kudu
+  retains the legacy Sassaby `@history-YYYYMMDD` behavior for compatibility.
 
 Kudu does not mount the store. Mount one first with Sassaby, for example:
 
 ```sh
-mkdir -p "$HOME/store-mount" "$HOME/store-backing"
+mkdir -p "$HOME/store-mount" "$HOME/store-backing" "$HOME/.kudu/history"
 sassaby mount "$HOME/store-mount" --source "$HOME/store-backing"
+export KUDU_HISTORY_DIR="$HOME/.kudu/history"
 ```
 
-Mount permissions and host FUSE configuration still apply.
+Mount permissions, host FUSE configuration and history-directory permissions
+still apply. If several hosts share a store, point them at the same shared
+history directory so their audit rows remain together.
 
 ## Build and install
 
@@ -184,12 +192,13 @@ kudu explain  --root "$HOME/store-mount" lse_…
 kudu doctor   --root "$HOME/store-mount"
 ```
 
-Every command accepts `--json` for a stable machine-readable result and
-`--root` (or the `KUDU_ROOT` environment variable).
+Every command accepts `--json` for a stable machine-readable result,
+`--root` (or the `KUDU_ROOT` environment variable) and `--history-dir` (or
+`KUDU_HISTORY_DIR`).
 
 `acquire --json` returns an object with `lease` (the full lease record),
 `token` (omitted when `--token-file` was used), `stateVersion`, `historyError`
-when the daily history append failed, and `tokenFile` when `--token-file` was
+when the history append failed, and `tokenFile` when `--token-file` was
 used. A failed token-file write releases the just-granted lease and fails the
 command. `verify --json` returns `verified`, `reason`, `suspect` and the lease
 view.
@@ -197,7 +206,9 @@ view.
 ## Library
 
 ```go
-client, err := kudu.OpenSassaby(root, kudu.Options{})
+client, err := kudu.OpenSassaby(root, kudu.Options{
+    HistoryDir: "/path/to/kudu-history",
+})
 grant, err := client.Acquire(ctx, kudu.AcquireRequest{
     Resources: []string{"alpha", "bravo"},
     TTL:       15 * time.Minute,
@@ -211,7 +222,11 @@ verified, err := client.Verify(ctx, kudu.VerifyRequest{
 
 `kudu.New(backend, options)` accepts an in-memory `Backend` for tests.
 `Options.Now`, `Options.MaxRetries` (default 20) and `Options.OnHistoryError`
-control the clock, contention retries and history failures.
+control the clock, contention retries and history failures. `Options.HistoryDir`
+selects flat history storage; `Options.HistorySegmentMaxBytes` and
+`Options.HistorySegmentMaxRows` override its segment limits (defaults: 8 MiB and
+10,000 rows). Leaving `HistoryDir` empty keeps the legacy Sassaby history table
+behavior.
 
 ## The lease document
 
@@ -268,7 +283,7 @@ whole on every transition.
   resource name may contain `/`.
 - `recent` is a bounded copy of the most recent transitions, used by
   `status --recent` (`StatusRequest.IncludeRecent`) and to reconcile a failed
-  history append. The daily files remain the durable history.
+  history append. The history segments remain the durable audit history.
 - `writer` identifies the process that committed the document, not necessarily
   the holder.
 
@@ -319,22 +334,34 @@ a process verify or read a lease, which is what a protected service needs.
 
 ## History
 
-Each transition is appended to `_leases/@history-YYYYMMDD`, where the day is
-the UTC date of the transition's commit time. The file is created on its first
-record and is append-only thereafter. A day with no transitions has no file.
+When `HistoryDir` is configured, each transition is appended to a flat JSONL
+segment named `@history-YYYYMMDD-NNNN.jsonl` under that directory, where the day
+is the UTC date of the transition's commit time. Segments start at `0001` for
+each day and rotate when adding the next row would exceed the byte limit
+(default 8 MiB) or when the row limit (default 10,000 rows) is reached. A UTC
+day change starts a new segment series for the new day. Segments are written
+with `O_APPEND` and one `fsync` per row under a directory lock; an append never
+reads, copies, hashes or rewrites an existing segment.
 
-Records are appended through Sassaby's `[_count]` helper, which resolves the
-next record index under the store's mutation lock, so concurrent writers cannot
-overwrite one another. A transition that commits just before midnight is
-written to the day it committed in, even if the append itself reaches the store
-after midnight.
+Small bookkeeping files live beside the segments: `.history.lock` serializes
+appends across processes, and `.history-YYYYMMDD.state` caches the active
+segment's byte/row counts. If that state file is lost or stale, Kudu starts a
+new segment after the newest existing segment for that day rather than reading
+the old one; a transition still goes to the day it committed in even if the
+append reaches disk after midnight.
+
+When no `HistoryDir` is configured, Kudu writes legacy Sassaby daily history
+tables to `_leases/@history-YYYYMMDD`. In either mode, existing legacy Sassaby
+daily tables remain readable and are merged with flat segments by `history`,
+`explain` and `doctor`; this is the compatibility/migration path and requires no
+rewrite of old files. New rows are written only to the configured destination.
 
 This version performs no retention or deletion. The `history` block in the
 document records `retentionDays`, `oldestRetainedDay` and the last retention
 actor for a future retention command, but nothing is removed automatically.
-`doctor` checks that the daily files contain the transitions still present in
+`doctor` checks that the history files contain the transitions still present in
 the recent window, and `doctor --fix` re-appends a recent row that is missing
-from its day file.
+from its destination and day.
 
 ## Transitions
 
@@ -414,11 +441,13 @@ resource the lease holds after the expansion, the added names included, in
 | `kudu status` | show current leases/locks, state and expiries (fences in `--json`) |
 | `kudu history` | show recorded transitions for a day or range |
 | `kudu explain` | show one lease's current view, full lifecycle and, for a lock, its reclaim evidence |
-| `kudu doctor` | check the document against the daily history |
+| `kudu doctor` | check the document against its history |
 
 Common flags:
 
 - `--root PATH` (or `KUDU_ROOT`) is the mounted store root and is required.
+- `--history-dir PATH` (or `KUDU_HISTORY_DIR`) selects the append-only flat
+  history directory. If omitted, legacy Sassaby history tables are used.
 - `--json` prints a stable JSON result.
 - `--token-file PATH` writes (on acquire) or reads (on renew, release, shrink,
   expand) the holder token. Tokens are not accepted on the command line.
@@ -443,7 +472,7 @@ Lock flags:
 `kudu init` creates `_leases`; if the directory already exists without a
 document, it refuses and requires an operator to resolve the partial state.
 `kudu doctor` never repairs the document; `--fix` only appends recent rows that
-are missing from their day file.
+are missing from their history destination for that row's UTC day.
 
 ## Atomicity and contention
 
@@ -531,8 +560,8 @@ flag-parse error (unknown flag or malformed value) exits `1`.
   Every process that user runs can read the document; the holder token prevents
   accidental renewal or release by another caller, not deliberate tampering.
 - **One live document.** If `_leases/@state` is lost or corrupted, every current
-  lease is lost with it. Kudu refuses to recreate a document silently. The daily
-  files are historical evidence, not current state; recovery is a deliberate
+  lease is lost with it. Kudu refuses to recreate a document silently. History
+  segments are historical evidence, not current state; recovery is a deliberate
   operator action.
 - **No scheduled reaping.** This version does not run a reaper and offers no
   manual sweep command. An expired lease is reported as expired and is removed
@@ -548,10 +577,12 @@ flag-parse error (unknown flag or malformed value) exits `1`.
   at most 1,024 bytes; purpose 4,096; each holder identity field 1,024; labels
   8,192; break evidence detail 2,048. A lease TTL is 60–3,600 seconds; one
   history query spans at most 3,660 days.
-- **History retention is manual.** Daily files are append-only and are never
-  deleted automatically. Long retention is a policy of not deleting them.
+- **History retention is manual.** Flat segments and legacy daily files are
+  append-only and are never deleted automatically. Long retention is a policy of
+  not deleting them. Flat segment rotation bounds individual files, not the
+  total per-day or total history size.
 - **Linux and Sassaby only.** Kudu does not mount or create the store, and it
-  does not work on a plain directory.
+  does not work without a mounted Sassaby store for the live document.
 
 ## Tests
 

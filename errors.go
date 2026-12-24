@@ -39,7 +39,7 @@ var (
 	ErrTokenMismatch = errors.New("kudu: holder token does not match")
 	// ErrNotMounted reports a root that is not a mounted file store.
 	ErrNotMounted = errors.New("kudu: root is not a mounted file store")
-	// ErrHistory reports an unreadable history file.
+	// ErrHistory reports an unreadable or unwritable history destination.
 	ErrHistory = errors.New("kudu: history error")
 	// ErrDenied classifies a refused acquisition.
 	ErrDenied = errors.New("kudu: resources are held")
