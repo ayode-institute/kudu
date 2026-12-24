@@ -26,6 +26,9 @@ func TestHelpVersionAndLicense(t *testing.T) {
 	if !strings.Contains(stdout.String(), "break") {
 		t.Fatalf("--help output does not list break: %s", stdout.String())
 	}
+	if !strings.Contains(stdout.String(), "--history-dir") {
+		t.Fatalf("--help output does not mention --history-dir: %s", stdout.String())
+	}
 
 	stdout.Reset()
 	stderr.Reset()

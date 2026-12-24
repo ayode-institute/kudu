@@ -4,8 +4,9 @@
 // Licensed under the MIT License. See LICENSE in the repository root.
 // https://ayode.institute
 
-// Command kudu manages durable, auditable leases over named resources stored
-// in a mounted Sassaby filesystem.
+// Command kudu manages durable, auditable leases over named resources with the
+// live document stored in a mounted Sassaby filesystem and history in flat
+// append-only segments.
 package main
 
 import (
@@ -96,7 +97,9 @@ Commands:
   kudu --license
   kudu --version
 
-Every command accepts --root (or KUDU_ROOT), the mounted store root.
+Every command accepts --root (or KUDU_ROOT), the mounted store root, and
+--history-dir (or KUDU_HISTORY_DIR), the append-only flat history directory.
+Without --history-dir, legacy Sassaby history tables remain in use.
 `)
 }
 
@@ -119,11 +122,15 @@ func addRoot(fs *flag.FlagSet) *string {
 	return fs.String("root", os.Getenv("KUDU_ROOT"), "mounted store root (or KUDU_ROOT)")
 }
 
-func openClient(root string) (*kudu.Client, error) {
+func addHistoryDir(fs *flag.FlagSet) *string {
+	return fs.String("history-dir", os.Getenv("KUDU_HISTORY_DIR"), "append-only flat history directory (or KUDU_HISTORY_DIR)")
+}
+
+func openClient(root, historyDir string) (*kudu.Client, error) {
 	if strings.TrimSpace(root) == "" {
 		return nil, fmt.Errorf("%w: --root is required", kudu.ErrInvalidRequest)
 	}
-	return kudu.OpenSassaby(root, kudu.Options{})
+	return kudu.OpenSassaby(root, kudu.Options{HistoryDir: historyDir})
 }
 
 func fail(stderr io.Writer, err error) int {
@@ -237,11 +244,12 @@ func grantResources(grants []kudu.ResourceGrant) []string {
 func cmdInit(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("init", stderr)
 	root := addRoot(fs)
+	historyDir := addHistoryDir(fs)
 	jsonOut := fs.Bool("json", false, "print JSON")
 	if err := fs.Parse(args); err != nil {
 		return exitCode(err)
 	}
-	client, err := openClient(*root)
+	client, err := openClient(*root, *historyDir)
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -262,6 +270,7 @@ func cmdInit(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("acquire", stderr)
 	root := addRoot(fs)
+	historyDir := addHistoryDir(fs)
 	var resources stringList
 	fs.Var(&resources, "resource", "resource name (repeatable)")
 	ttl := fs.Duration("ttl", 0, "lease lifetime (default 15m; leases only)")
@@ -286,7 +295,7 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	if err != nil {
 		return fail(stderr, err)
 	}
-	client, err := openClient(*root)
+	client, err := openClient(*root, *historyDir)
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -357,6 +366,7 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 func cmdRenew(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("renew", stderr)
 	root := addRoot(fs)
+	historyDir := addHistoryDir(fs)
 	leaseID := fs.String("lease", "", "lease id")
 	tokenFile := fs.String("token-file", "", "file holding the holder token")
 	ttl := fs.Duration("ttl", 0, "new lifetime (zero keeps the current lifetime)")
@@ -368,7 +378,7 @@ func cmdRenew(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if err != nil {
 		return fail(stderr, err)
 	}
-	client, err := openClient(*root)
+	client, err := openClient(*root, *historyDir)
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -392,6 +402,7 @@ func cmdRenew(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 func cmdRelease(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("release", stderr)
 	root := addRoot(fs)
+	historyDir := addHistoryDir(fs)
 	leaseID := fs.String("lease", "", "lease id")
 	tokenFile := fs.String("token-file", "", "file holding the holder token")
 	jsonOut := fs.Bool("json", false, "print JSON")
@@ -402,7 +413,7 @@ func cmdRelease(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	if err != nil {
 		return fail(stderr, err)
 	}
-	client, err := openClient(*root)
+	client, err := openClient(*root, *historyDir)
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -426,6 +437,7 @@ func cmdRelease(ctx context.Context, args []string, stdout, stderr io.Writer) in
 func cmdBreak(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("break", stderr)
 	root := addRoot(fs)
+	historyDir := addHistoryDir(fs)
 	leaseID := fs.String("lease", "", "lock id")
 	kind := fs.String("evidence-kind", "", "process-gone, boot-changed, holder-stopped, or operator")
 	detail := fs.String("evidence-detail", "", "evidence detail")
@@ -436,7 +448,7 @@ func cmdBreak(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if err := fs.Parse(args); err != nil {
 		return exitCode(err)
 	}
-	client, err := openClient(*root)
+	client, err := openClient(*root, *historyDir)
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -466,6 +478,7 @@ func cmdBreak(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 func cmdShrink(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("shrink", stderr)
 	root := addRoot(fs)
+	historyDir := addHistoryDir(fs)
 	leaseID := fs.String("lease", "", "lease id")
 	tokenFile := fs.String("token-file", "", "file holding the holder token")
 	var resources stringList
@@ -478,7 +491,7 @@ func cmdShrink(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if err != nil {
 		return fail(stderr, err)
 	}
-	client, err := openClient(*root)
+	client, err := openClient(*root, *historyDir)
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -506,6 +519,7 @@ func cmdShrink(ctx context.Context, args []string, stdout, stderr io.Writer) int
 func cmdExpand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("expand", stderr)
 	root := addRoot(fs)
+	historyDir := addHistoryDir(fs)
 	leaseID := fs.String("lease", "", "lease id")
 	tokenFile := fs.String("token-file", "", "file holding the holder token")
 	var resources stringList
@@ -518,7 +532,7 @@ func cmdExpand(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if err != nil {
 		return fail(stderr, err)
 	}
-	client, err := openClient(*root)
+	client, err := openClient(*root, *historyDir)
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -549,6 +563,7 @@ func cmdExpand(ctx context.Context, args []string, stdout, stderr io.Writer) int
 func cmdVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("verify", stderr)
 	root := addRoot(fs)
+	historyDir := addHistoryDir(fs)
 	leaseID := fs.String("lease", "", "lease id")
 	var resources stringList
 	fs.Var(&resources, "resource", "resource to require (repeatable)")
@@ -556,7 +571,7 @@ func cmdVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if err := fs.Parse(args); err != nil {
 		return exitCode(err)
 	}
-	client, err := openClient(*root)
+	client, err := openClient(*root, *historyDir)
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -590,6 +605,7 @@ func cmdVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int
 func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("status", stderr)
 	root := addRoot(fs)
+	historyDir := addHistoryDir(fs)
 	var resources stringList
 	fs.Var(&resources, "resource", "resource filter (repeatable)")
 	leaseID := fs.String("lease", "", "lease filter")
@@ -598,7 +614,7 @@ func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if err := fs.Parse(args); err != nil {
 		return exitCode(err)
 	}
-	client, err := openClient(*root)
+	client, err := openClient(*root, *historyDir)
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -666,6 +682,7 @@ func parseDay(value string) (time.Time, error) {
 func cmdHistory(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("history", stderr)
 	root := addRoot(fs)
+	historyDir := addHistoryDir(fs)
 	dayText := fs.String("day", "", "UTC day (YYYY-MM-DD); defaults to today")
 	sinceText := fs.String("since", "", "start day (YYYY-MM-DD)")
 	untilText := fs.String("until", "", "end day (YYYY-MM-DD)")
@@ -690,7 +707,7 @@ func cmdHistory(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	if err != nil {
 		return fail(stderr, err)
 	}
-	client, err := openClient(*root)
+	client, err := openClient(*root, *historyDir)
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -753,6 +770,7 @@ func cmdHistory(ctx context.Context, args []string, stdout, stderr io.Writer) in
 func cmdExplain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("explain", stderr)
 	root := addRoot(fs)
+	historyDir := addHistoryDir(fs)
 	jsonOut := fs.Bool("json", false, "print JSON")
 	if err := fs.Parse(args); err != nil {
 		return exitCode(err)
@@ -760,7 +778,7 @@ func cmdExplain(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	if fs.NArg() != 1 {
 		return fail(stderr, fmt.Errorf("%w: explain requires one lease id", kudu.ErrInvalidRequest))
 	}
-	client, err := openClient(*root)
+	client, err := openClient(*root, *historyDir)
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -836,12 +854,13 @@ func cmdExplain(ctx context.Context, args []string, stdout, stderr io.Writer) in
 func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("doctor", stderr)
 	root := addRoot(fs)
+	historyDir := addHistoryDir(fs)
 	fix := fs.Bool("fix", false, "append recent transitions missing from history")
 	jsonOut := fs.Bool("json", false, "print JSON")
 	if err := fs.Parse(args); err != nil {
 		return exitCode(err)
 	}
-	client, err := openClient(*root)
+	client, err := openClient(*root, *historyDir)
 	if err != nil {
 		return fail(stderr, err)
 	}

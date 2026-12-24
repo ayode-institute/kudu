@@ -87,7 +87,8 @@ func mountSassaby(t *testing.T) string {
 
 func TestRealMountLeaseLifecycle(t *testing.T) {
 	root := mountSassaby(t)
-	client, err := OpenSassaby(root, Options{})
+	historyDir := filepath.Join(t.TempDir(), "history")
+	client, err := OpenSassaby(root, Options{HistoryDir: historyDir})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -107,7 +108,7 @@ func TestRealMountLeaseLifecycle(t *testing.T) {
 		t.Fatal("acquisition returned no token or lease id")
 	}
 
-	other, err := OpenSassaby(root, Options{})
+	other, err := OpenSassaby(root, Options{HistoryDir: historyDir})
 	if err != nil {
 		t.Fatalf("open second client: %v", err)
 	}
@@ -136,6 +137,9 @@ func TestRealMountLeaseLifecycle(t *testing.T) {
 	if len(history) < 2 {
 		t.Fatalf("history has %d rows", len(history))
 	}
+	if names := flatSegmentFiles(t, historyDir); len(names) == 0 {
+		t.Fatal("real-mount history did not write a flat segment")
+	}
 	explanation, err := client.Explain(context.Background(), grant.Lease.ID)
 	if err != nil {
 		t.Fatalf("explain: %v", err)
@@ -162,7 +166,8 @@ func TestRealMountLeaseLifecycle(t *testing.T) {
 
 func TestRealMountConcurrentAcquire(t *testing.T) {
 	root := mountSassaby(t)
-	client, err := OpenSassaby(root, Options{})
+	historyDir := filepath.Join(t.TempDir(), "history")
+	client, err := OpenSassaby(root, Options{HistoryDir: historyDir})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -177,7 +182,7 @@ func TestRealMountConcurrentAcquire(t *testing.T) {
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()
-			other, err := OpenSassaby(root, Options{})
+			other, err := OpenSassaby(root, Options{HistoryDir: historyDir})
 			if err != nil {
 				denied <- err
 				return

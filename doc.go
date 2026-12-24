@@ -8,9 +8,11 @@
 // bounded by time, and locks bounded by their holder until released or broken
 // by evidence.
 //
-// A Client keeps one live claim document and a daily append-only history in a
-// mounted Sassaby filesystem. Acquisition is a compare-and-swap on the live
-// document, so a claim that names several resources is granted all at once or
-// not at all. Each transition records the caller's identity, the process that
-// made the claim, the resources involved and the time of the commit.
+// A Client keeps one live claim document in a mounted Sassaby filesystem and
+// its audit history as append-only JSONL segments in a configured flat history
+// directory (or legacy Sassaby daily tables when no history directory is set).
+// Acquisition is a compare-and-swap on the live document, so a claim that names
+// several resources is granted all at once or not at all. Each transition
+// records the caller's identity, the process that made the claim, the resources
+// involved and the time of the commit.
 package kudu

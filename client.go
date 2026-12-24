@@ -13,12 +13,10 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"path"
 	"sort"
 	"strings"
 	"time"
@@ -44,6 +42,16 @@ type Options struct {
 	Version string
 	// Process overrides the observed calling process. Leave zero to observe it.
 	Process Process
+	// HistoryDir selects a plain directory for append-only flat history
+	// segments. When empty, Kudu keeps using legacy Sassaby history tables.
+	// New callers should set HistoryDir; legacy Sassaby history remains
+	// readable when it is set.
+	HistoryDir string
+	// HistorySegmentMaxBytes and HistorySegmentMaxRows bound one flat history
+	// segment. Zero selects the defaults (8 MiB and 10,000 rows). A UTC day
+	// change always starts a new segment for that day.
+	HistorySegmentMaxBytes int64
+	HistorySegmentMaxRows  int
 	// OnHistoryError receives a failed history append. The state write is
 	// authoritative; the row remains in the recent window for reconciliation.
 	OnHistoryError func(error)
@@ -52,6 +60,7 @@ type Options struct {
 // Client reads and writes one lease document and its daily history.
 type Client struct {
 	backend Backend
+	history *flatHistory
 	opts    Options
 }
 
@@ -81,7 +90,11 @@ func New(backend Backend, opts Options) *Client {
 	if opts.Version == "" {
 		opts.Version = Version
 	}
-	return &Client{backend: backend, opts: opts}
+	client := &Client{backend: backend, opts: opts}
+	if dir := strings.TrimSpace(opts.HistoryDir); dir != "" {
+		client.history = newFlatHistory(dir, opts.HistorySegmentMaxBytes, opts.HistorySegmentMaxRows)
+	}
+	return client
 }
 
 // HolderInput is the caller-supplied part of a holder identity. Producer is
@@ -1539,12 +1552,7 @@ func (c *Client) Doctor(ctx context.Context, req DoctorOptions) (DoctorReport, e
 			continue
 		}
 		if req.Fix {
-			data, marshalErr := json.Marshal(row)
-			if marshalErr != nil {
-				report.Findings = append(report.Findings, fmt.Sprintf("sequence %d: %v", row.Seq, marshalErr))
-				continue
-			}
-			if appendErr := c.backend.AppendRow(path.Join(leaseDir, historyName(row.TS)), data); appendErr != nil {
+			if appendErr := c.appendHistoryRow(row); appendErr != nil {
 				report.Findings = append(report.Findings, fmt.Sprintf("sequence %d: %v", row.Seq, appendErr))
 				continue
 			}

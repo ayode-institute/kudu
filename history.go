@@ -23,8 +23,10 @@ const (
 )
 
 type historyEntry struct {
-	Name string
-	Day  time.Time
+	Name    string
+	Day     time.Time
+	Segment int
+	Legacy  bool
 }
 
 func utcDay(t time.Time) time.Time {
@@ -47,14 +49,20 @@ func parseHistoryName(name string) (time.Time, bool) {
 	return day.UTC(), true
 }
 
+func (c *Client) appendHistoryRow(row Transition) error {
+	data, err := json.Marshal(row)
+	if err != nil {
+		return err
+	}
+	if c.history != nil {
+		return c.history.Append(row.TS, data)
+	}
+	return c.backend.AppendRow(path.Join(leaseDir, historyName(row.TS)), data)
+}
+
 func (c *Client) appendTransitions(rows []Transition) error {
 	for _, row := range rows {
-		data, err := json.Marshal(row)
-		if err != nil {
-			return fmt.Errorf("%w: seq %d: %v", ErrHistory, row.Seq, err)
-		}
-		target := path.Join(leaseDir, historyName(row.TS))
-		if err := c.backend.AppendRow(target, data); err != nil {
+		if err := c.appendHistoryRow(row); err != nil {
 			return fmt.Errorf("%w: seq %d: %v", ErrHistory, row.Seq, err)
 		}
 	}
@@ -72,9 +80,31 @@ func (c *Client) listHistory() ([]historyEntry, error) {
 		if !ok {
 			continue
 		}
-		entries = append(entries, historyEntry{Name: name, Day: day})
+		entries = append(entries, historyEntry{Name: name, Day: day, Legacy: true})
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Day.Before(entries[j].Day) })
+	if c.history != nil {
+		segments, err := c.history.ListSegments()
+		if err != nil {
+			return nil, err
+		}
+		for _, segment := range segments {
+			entries = append(entries, historyEntry{
+				Name: segment.Name, Day: segment.Day, Segment: segment.Index,
+			})
+		}
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if !entries[i].Day.Equal(entries[j].Day) {
+			return entries[i].Day.Before(entries[j].Day)
+		}
+		if entries[i].Legacy != entries[j].Legacy {
+			return entries[i].Legacy
+		}
+		if entries[i].Segment != entries[j].Segment {
+			return entries[i].Segment < entries[j].Segment
+		}
+		return entries[i].Name < entries[j].Name
+	})
 	return entries, nil
 }
 
@@ -97,14 +127,23 @@ func decodeHistory(data []byte) ([]Transition, error) {
 	return rows, nil
 }
 
-func (c *Client) readHistoryFile(name string) ([]Transition, string, error) {
-	data, version, err := c.backend.ReadTable(path.Join(leaseDir, name))
+func (c *Client) readHistoryFile(entry historyEntry) ([]Transition, string, error) {
+	var data []byte
+	var version string
+	var err error
+	if entry.Legacy {
+		data, version, err = c.backend.ReadTable(path.Join(leaseDir, entry.Name))
+	} else if c.history != nil {
+		data, err = c.history.ReadSegment(entry.Name)
+	} else {
+		return nil, "", fmt.Errorf("%w: %s: flat history is not configured", ErrHistory, entry.Name)
+	}
 	if err != nil {
 		return nil, "", err
 	}
 	rows, err := decodeHistory(data)
 	if err != nil {
-		return nil, version, fmt.Errorf("%w: %s: %v", ErrHistory, name, err)
+		return nil, version, fmt.Errorf("%w: %s: %v", ErrHistory, entry.Name, err)
 	}
 	return rows, version, nil
 }
@@ -137,7 +176,7 @@ func (c *Client) readHistoryRange(from, to time.Time) ([]Transition, []HistoryFi
 		if entry.Day.Before(from) || entry.Day.After(to) {
 			continue
 		}
-		dayRows, version, err := c.readHistoryFile(entry.Name)
+		dayRows, version, err := c.readHistoryFile(entry)
 		if err != nil {
 			findings = append(findings, err.Error())
 			continue
@@ -167,7 +206,7 @@ func (c *Client) readAllHistory() ([]Transition, []HistoryFile, []string, error)
 	var files []HistoryFile
 	var findings []string
 	for _, entry := range entries {
-		dayRows, version, err := c.readHistoryFile(entry.Name)
+		dayRows, version, err := c.readHistoryFile(entry)
 		if err != nil {
 			findings = append(findings, err.Error())
 			continue
