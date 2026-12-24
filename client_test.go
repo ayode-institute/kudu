@@ -7,7 +7,9 @@
 package kudu
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"strings"
@@ -414,6 +416,7 @@ func TestGetReturnsTheWholeNode(t *testing.T) {
 		t.Fatalf("missing lease = %v, want ErrLeaseNotFound", err)
 	}
 }
+
 // Expanding a lease keeps the existing grants, fences and expiry, adds the new
 // resources, and records one expand transition. Re-adding a shrunk resource is
 // allowed when it is free again.
@@ -557,5 +560,91 @@ func TestExpandNoOpAndErrors(t *testing.T) {
 	*clock = clock.Add(11 * time.Minute)
 	if _, err := client.Expand(context.Background(), ExpandRequest{LeaseID: grant.Lease.ID, Token: grant.Token, Resources: []string{"bravo"}}); !errors.Is(err, ErrLeaseExpired) {
 		t.Fatalf("expired lease = %v", err)
+	}
+}
+
+// A stale CAS conflict is expected contention: retry with capped exponential
+// backoff plus randomized jitter, and only surface the contention when the
+// retry budget is exhausted.
+func TestRetryBackoffIsExponentialAndJittered(t *testing.T) {
+	zero := bytes.NewReader(make([]byte, 8*8))
+	client := New(newFakeBackend(), Options{
+		RetryDelay:    10 * time.Millisecond,
+		RetryMaxDelay: 40 * time.Millisecond,
+		Rand:          zero,
+	})
+	for _, tc := range []struct {
+		attempt int
+		want    time.Duration
+	}{
+		{1, 5 * time.Millisecond},
+		{2, 10 * time.Millisecond},
+		{3, 20 * time.Millisecond},
+		{4, 20 * time.Millisecond},
+		{8, 20 * time.Millisecond},
+	} {
+		if got := client.retryDelay(tc.attempt); got != tc.want {
+			t.Fatalf("retryDelay(%d) = %v, want %v", tc.attempt, got, tc.want)
+		}
+	}
+	// The jitter offset is derived from the random source: a non-zero value
+	// lands strictly above the equal-jitter floor and never above the ceiling.
+	raw := make([]byte, 8)
+	binary.LittleEndian.PutUint64(raw, 3)
+	jittered := New(newFakeBackend(), Options{
+		RetryDelay:    10 * time.Millisecond,
+		RetryMaxDelay: 40 * time.Millisecond,
+		Rand:          bytes.NewReader(append(raw, make([]byte, 7*8)...)),
+	})
+	got := jittered.retryDelay(1)
+	if got <= 5*time.Millisecond || got > 10*time.Millisecond {
+		t.Fatalf("jittered retryDelay(1) = %v, want (5ms, 10ms]", got)
+	}
+}
+
+func TestStaleCASRetriesThenSucceeds(t *testing.T) {
+	client, fake, _ := testClient(t)
+	mustInit(t, client)
+	fake.staleCAS = 2
+	grant := acquire(t, client, "worker-1", "alpha")
+	if grant.Lease.ID == "" || fake.casCalls != 3 {
+		t.Fatalf("grant=%+v casCalls=%d, want success after 3 CAS attempts", grant, fake.casCalls)
+	}
+}
+
+func TestStaleCASExhaustionReturnsErrContended(t *testing.T) {
+	client, fake, _ := testClient(t)
+	client.opts.MaxRetries = 2
+	client.opts.RetryDelay = time.Microsecond
+	client.opts.RetryMaxDelay = time.Microsecond
+	mustInit(t, client)
+	fake.staleCAS = 100
+	_, err := client.Acquire(context.Background(), AcquireRequest{
+		Resources: []string{"alpha"}, TTL: time.Minute,
+		Holder: HolderInput{Producer: "worker-1"},
+	})
+	if !errors.Is(err, ErrContended) {
+		t.Fatalf("err = %v, want ErrContended", err)
+	}
+	if fake.casCalls != 3 {
+		t.Fatalf("casCalls = %d, want MaxRetries+1 = 3", fake.casCalls)
+	}
+}
+
+func TestNonStaleCASErrorIsNotRetried(t *testing.T) {
+	client, fake, _ := testClient(t)
+	client.opts.MaxRetries = 5
+	mustInit(t, client)
+	sentinel := errors.New("mount unavailable")
+	fake.casErr = sentinel
+	_, err := client.Acquire(context.Background(), AcquireRequest{
+		Resources: []string{"alpha"}, TTL: time.Minute,
+		Holder: HolderInput{Producer: "worker-1"},
+	})
+	if !errors.Is(err, sentinel) || errors.Is(err, ErrContended) {
+		t.Fatalf("err = %v, want the non-stale backend error", err)
+	}
+	if fake.casCalls != 1 {
+		t.Fatalf("casCalls = %d, want 1 (no retry for non-stale errors)", fake.casCalls)
 	}
 }

@@ -222,11 +222,15 @@ verified, err := client.Verify(ctx, kudu.VerifyRequest{
 
 `kudu.New(backend, options)` accepts an in-memory `Backend` for tests.
 `Options.Now`, `Options.MaxRetries` (default 20) and `Options.OnHistoryError`
-control the clock, contention retries and history failures. `Options.HistoryDir`
-selects flat history storage; `Options.HistorySegmentMaxBytes` and
-`Options.HistorySegmentMaxRows` override its segment limits (defaults: 8 MiB and
-10,000 rows). Leaving `HistoryDir` empty keeps the legacy Sassaby history table
-behavior.
+control the clock, contention retries and history failures. A stale CAS result
+(`ErrStale`, including Sassaby `ESTALE` on a replaced version) is expected
+contention: it is retried with capped exponential backoff plus randomized equal
+jitter (`Options.RetryDelay`, default 10 ms; `Options.RetryMaxDelay`, default
+250 ms), and only becomes `ErrContended` after the retry budget is exhausted.
+`Options.HistoryDir` selects flat history storage; `Options.HistorySegmentMaxBytes`
+and `Options.HistorySegmentMaxRows` override its segment limits (defaults: 8 MiB
+and 10,000 rows). Leaving `HistoryDir` empty keeps the legacy Sassaby history
+table behavior.
 
 ## The lease document
 

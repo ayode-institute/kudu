@@ -25,18 +25,29 @@ import (
 const (
 	leaseDir  = "_leases"
 	statePath = leaseDir + "/@state"
+
+	defaultMaxRetries    = 20
+	defaultRetryDelay    = 10 * time.Millisecond
+	defaultRetryMaxDelay = 250 * time.Millisecond
 )
 
 // Options configures a Client. Zero values select defaults.
 type Options struct {
 	// Now supplies the current time. Tests use it to advance past a lease TTL.
 	Now func() time.Time
-	// Rand supplies randomness for lease identifiers and holder tokens.
+	// Rand supplies randomness for lease identifiers, holder tokens and
+	// retry-jitter offsets.
 	Rand io.Reader
 	// MaxRetries bounds compare-and-swap retries on contention.
 	MaxRetries int
-	// RetryDelay is the base delay between retries.
+	// RetryDelay is the base delay between retries. Retries use capped
+	// exponential backoff with equal jitter: each attempt waits between half
+	// and all of the current exponential ceiling.
 	RetryDelay time.Duration
+	// RetryMaxDelay bounds the exponential backoff between retries. Zero
+	// selects the default (250 ms). A value below RetryDelay caps the first
+	// backoff at RetryMaxDelay.
+	RetryMaxDelay time.Duration
 	// Service and Version are recorded as the writer identity.
 	Service string
 	Version string
@@ -79,10 +90,13 @@ func New(backend Backend, opts Options) *Client {
 		opts.Now = time.Now
 	}
 	if opts.MaxRetries <= 0 {
-		opts.MaxRetries = 20
+		opts.MaxRetries = defaultMaxRetries
 	}
 	if opts.RetryDelay <= 0 {
-		opts.RetryDelay = 10 * time.Millisecond
+		opts.RetryDelay = defaultRetryDelay
+	}
+	if opts.RetryMaxDelay <= 0 {
+		opts.RetryMaxDelay = defaultRetryMaxDelay
 	}
 	if opts.Service == "" {
 		opts.Service = "kudu"
@@ -407,6 +421,45 @@ func (c *Client) load() (*State, string, error) {
 	return st, version, nil
 }
 
+// retryDelay returns the wait before the given retry attempt: a capped
+// exponential backoff with equal jitter in [ceiling/2, ceiling]. The jitter
+// keeps contenders from retrying in lockstep after a stale CAS conflict.
+func (c *Client) retryDelay(attempt int) time.Duration {
+	if attempt <= 0 {
+		return 0
+	}
+	maxDelay := c.opts.RetryMaxDelay
+	ceiling := c.opts.RetryDelay
+	if ceiling > maxDelay {
+		ceiling = maxDelay
+	}
+	for i := 1; i < attempt && ceiling < maxDelay; i++ {
+		if ceiling > maxDelay/2 {
+			ceiling = maxDelay
+			break
+		}
+		ceiling *= 2
+	}
+	if ceiling > maxDelay {
+		ceiling = maxDelay
+	}
+	if ceiling <= 0 {
+		return 0
+	}
+	half := ceiling / 2
+	if half <= 0 {
+		return ceiling
+	}
+	var raw [8]byte
+	if _, err := io.ReadFull(c.random(), raw[:]); err != nil {
+		panic("kudu: random source failed: " + err.Error())
+	}
+	value := uint64(raw[0]) | uint64(raw[1])<<8 | uint64(raw[2])<<16 | uint64(raw[3])<<24 |
+		uint64(raw[4])<<32 | uint64(raw[5])<<40 | uint64(raw[6])<<48 | uint64(raw[7])<<56
+	offset := time.Duration(value % uint64(half+1))
+	return half + offset
+}
+
 func (c *Client) update(ctx context.Context, mutate func(*State, string, time.Time) ([]Transition, error)) (updateOutcome, error) {
 	var last error
 	for attempt := 0; attempt <= c.opts.MaxRetries; attempt++ {
@@ -414,11 +467,7 @@ func (c *Client) update(ctx context.Context, mutate func(*State, string, time.Ti
 			return updateOutcome{}, err
 		}
 		if attempt > 0 {
-			delay := c.opts.RetryDelay * time.Duration(attempt)
-			if delay > 250*time.Millisecond {
-				delay = 250 * time.Millisecond
-			}
-			timer := time.NewTimer(delay)
+			timer := time.NewTimer(c.retryDelay(attempt))
 			select {
 			case <-ctx.Done():
 				timer.Stop()

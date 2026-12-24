@@ -27,6 +27,9 @@ type fakeBackend struct {
 	dirs       map[string]bool
 	failAppend error
 	casDelay   time.Duration
+	staleCAS   int
+	casErr     error
+	casCalls   int
 }
 
 func newFakeBackend() *fakeBackend {
@@ -49,6 +52,14 @@ func (f *fakeBackend) CAS(path, expected string, data []byte) (string, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.casCalls++
+	if f.casErr != nil {
+		return "", f.casErr
+	}
+	if f.staleCAS > 0 {
+		f.staleCAS--
+		return "", ErrStale
+	}
 	table, ok := f.tables[path]
 	if expected == "" {
 		if ok {
