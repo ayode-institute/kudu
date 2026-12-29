@@ -67,9 +67,10 @@ type Options struct {
 	// authoritative; the row remains in the recent window for reconciliation.
 	OnHistoryError func(error)
 	// RecentLimit bounds the transition window kept in the live document.
-	// Zero reads ~/.config/kudu/config.json (default 32).
+	// Zero reads $XDG_CONFIG_HOME/kudu/config.json (default ~/.config/kudu/config.json;
+	// default 32).
 	RecentLimit int
-	// ConfigPath overrides ~/.config/kudu/config.json. Tests and embedders use
+	// ConfigPath overrides the default config path. Tests and embedders use
 	// it to isolate configuration; zero selects the default path.
 	ConfigPath string
 }
