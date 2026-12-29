@@ -44,7 +44,7 @@ const (
 	MaxSuspectAfter = 24 * time.Hour
 
 	// DefaultRecentLimit is the transition window kept in the live document
-	// when neither Options.RecentLimit nor ~/.config/kudu/config.json sets one.
+	// when neither Options.RecentLimit nor the Kudu config file sets one.
 	DefaultRecentLimit = 32
 	// MinRecentLimit is the smallest accepted recent transition window.
 	MinRecentLimit = 1

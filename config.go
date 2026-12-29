@@ -18,13 +18,14 @@ import (
 	"strings"
 )
 
-// defaultConfigPath returns ~/.config/kudu/config.json.
+// defaultConfigPath returns $XDG_CONFIG_HOME/kudu/config.json, defaulting to
+// ~/.config/kudu/config.json when XDG_CONFIG_HOME is unset.
 func defaultConfigPath() (string, error) {
-	home, err := os.UserHomeDir()
+	directory, err := os.UserConfigDir()
 	if err != nil {
-		return "", fmt.Errorf("%w: cannot resolve home directory for kudu config: %v", ErrInvalidRequest, err)
+		return "", fmt.Errorf("%w: cannot resolve user config directory for kudu config: %v", ErrInvalidRequest, err)
 	}
-	return filepath.Join(home, ".config", "kudu", "config.json"), nil
+	return filepath.Join(directory, "kudu", "config.json"), nil
 }
 
 func validateRecentLimit(limit int) error {
@@ -35,8 +36,9 @@ func validateRecentLimit(limit int) error {
 }
 
 // resolveRecentLimit selects the recent-transition window: an explicit
-// Options.RecentLimit wins, then ~/.config/kudu/config.json (or
-// Options.ConfigPath when set), then DefaultRecentLimit.
+// Options.RecentLimit wins, then $XDG_CONFIG_HOME/kudu/config.json (default
+// ~/.config/kudu/config.json), or Options.ConfigPath when set, then
+// DefaultRecentLimit.
 func resolveRecentLimit(opts Options) (int, error) {
 	if opts.RecentLimit != 0 {
 		if err := validateRecentLimit(opts.RecentLimit); err != nil {

@@ -245,8 +245,9 @@ and 10,000 rows). Leaving `HistoryDir` empty keeps the legacy Sassaby history
 table behavior.
 
 `Options.RecentLimit` sets the number of recent transitions kept in the live
-document (1–1,024, default 32). It takes precedence over
-`~/.config/kudu/config.json`:
+document (1–1,024, default 32). It takes precedence over Kudu's configuration
+file, `$XDG_CONFIG_HOME/kudu/config.json` (defaulting to
+`~/.config/kudu/config.json`, honoring `XDG_CONFIG_HOME`):
 
 ```json
 {"recentLimit": 32}

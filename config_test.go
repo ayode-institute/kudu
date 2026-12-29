@@ -29,6 +29,47 @@ func writeConfig(t *testing.T, body string) string {
 	return path
 }
 
+func TestDefaultConfigPathHonorsXDGConfigHome(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", base)
+	path, err := defaultConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(base, "kudu", "config.json"); path != want {
+		t.Fatalf("defaultConfigPath = %q, want %q", path, want)
+	}
+}
+
+func TestDefaultConfigPathFallsBackToHomeConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", home)
+	path, err := defaultConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(home, ".config", "kudu", "config.json"); path != want {
+		t.Fatalf("defaultConfigPath = %q, want %q", path, want)
+	}
+}
+
+func TestResolveRecentLimitReadsStandardKuduConfig(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", base)
+	directory := filepath.Join(base, "kudu")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, "config.json"), []byte(`{"recentLimit":7}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := resolveRecentLimit(Options{})
+	if err != nil || got != 7 {
+		t.Fatalf("resolveRecentLimit = %d, %v; want 7", got, err)
+	}
+}
+
 func TestResolveRecentLimitDefaultsAndOverrides(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing.json")
 	got, err := resolveRecentLimit(Options{ConfigPath: missing})
