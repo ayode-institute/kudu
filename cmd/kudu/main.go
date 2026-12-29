@@ -81,9 +81,9 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `Usage: kudu <command> [flags]
 
 Commands:
-  init      create the lease directory and document
-  acquire   acquire a lease or lock over one or more resources
-  renew     extend a lease or send a lock heartbeat
+  init        create the lease directory and document
+  acquire     acquire a lease or lock over one or more resources
+  renew       extend a lease or send a lock heartbeat
   release   release a held claim
   break     break a lock with evidence, without acquiring it
   shrink    drop resources from a held claim
@@ -149,12 +149,16 @@ func exitCode(err error) int {
 	case errors.Is(err, flag.ErrHelp):
 		return 0
 	case errors.Is(err, kudu.ErrDenied),
+		errors.Is(err, kudu.ErrQueueRequired),
 		errors.Is(err, kudu.ErrReclaim),
 		errors.Is(err, kudu.ErrLockNotSuspect):
 		return 3
 	case errors.Is(err, kudu.ErrLeaseNotFound),
 		errors.Is(err, kudu.ErrLeaseExpired),
-		errors.Is(err, kudu.ErrTokenMismatch):
+		errors.Is(err, kudu.ErrTokenMismatch),
+		errors.Is(err, kudu.ErrWaitNotFound),
+		errors.Is(err, kudu.ErrWaitExpired),
+		errors.Is(err, kudu.ErrWaitTokenMismatch):
 		return 4
 	case errors.Is(err, kudu.ErrAlreadyInitialized),
 		errors.Is(err, kudu.ErrIncompleteInit):
@@ -609,6 +613,7 @@ func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	var resources stringList
 	fs.Var(&resources, "resource", "resource filter (repeatable)")
 	leaseID := fs.String("lease", "", "lease filter")
+	ticketID := fs.String("ticket", "", "queue ticket filter")
 	recent := fs.Bool("recent", false, "include the recent transition window")
 	jsonOut := fs.Bool("json", false, "print JSON")
 	if err := fs.Parse(args); err != nil {
@@ -618,7 +623,7 @@ func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if err != nil {
 		return fail(stderr, err)
 	}
-	status, err := client.Status(ctx, kudu.StatusRequest{Resources: resources, LeaseID: *leaseID, IncludeRecent: *recent})
+	status, err := client.Status(ctx, kudu.StatusRequest{Resources: resources, LeaseID: *leaseID, TicketID: *ticketID, IncludeRecent: *recent})
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -628,39 +633,74 @@ func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		}
 		return 0
 	}
-	if len(status.Leases) == 0 {
+	if len(status.Leases) == 0 && len(status.Waiters) == 0 {
 		fmt.Fprintln(stdout, "no leases held")
 		return 0
 	}
-	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "LEASE\tMODE\tRESOURCES\tPRODUCER\tSUBJECT\tHOST\tPID\tACQUIRED\tEXPIRES\tSUSPECT_AT\tSTATE")
-	for _, lease := range status.Leases {
-		state := "held"
-		if lease.Expired {
-			state = "expired"
-		} else if lease.Suspect {
-			state = "suspect"
+	if len(status.Leases) > 0 {
+		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "LEASE\tMODE\tRESOURCES\tPRODUCER\tSUBJECT\tHOST\tPID\tACQUIRED\tEXPIRES\tSUSPECT_AT\tSTATE")
+		for _, lease := range status.Leases {
+			state := "held"
+			if lease.Expired {
+				state = "expired"
+			} else if lease.Suspect {
+				state = "suspect"
+			}
+			mode := lease.Mode
+			if mode == "" {
+				mode = kudu.ModeLease
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
+				lease.ID,
+				mode,
+				strings.Join(grantResources(lease.Resources), ","),
+				lease.Holder.Producer,
+				lease.Holder.Subject,
+				lease.Holder.Process.Host,
+				lease.Holder.Process.PID,
+				formatTime(lease.AcquiredAt),
+				formatTime(lease.ExpiresAt),
+				formatTime(lease.SuspectAt),
+				state,
+			)
 		}
-		mode := lease.Mode
-		if mode == "" {
-			mode = kudu.ModeLease
+		if err := tw.Flush(); err != nil {
+			return fail(stderr, err)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
-			lease.ID,
-			mode,
-			strings.Join(grantResources(lease.Resources), ","),
-			lease.Holder.Producer,
-			lease.Holder.Subject,
-			lease.Holder.Process.Host,
-			lease.Holder.Process.PID,
-			formatTime(lease.AcquiredAt),
-			formatTime(lease.ExpiresAt),
-			formatTime(lease.SuspectAt),
-			state,
-		)
 	}
-	if err := tw.Flush(); err != nil {
-		return fail(stderr, err)
+	if len(status.Waiters) > 0 {
+		if len(status.Leases) > 0 {
+			fmt.Fprintln(stdout)
+		}
+		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "TICKET\tMODE\tPOSITION\tRESOURCES\tPRODUCER\tSUBJECT\tHOST\tPID\tENQUEUED\tEXPIRES\tSTATE")
+		for _, ticket := range status.Waiters {
+			state := "waiting"
+			if ticket.Expired {
+				state = "expired"
+			}
+			mode := ticket.Mode
+			if mode == "" {
+				mode = kudu.ModeLease
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+				ticket.ID,
+				mode,
+				ticket.Position,
+				strings.Join(ticket.Resources, ","),
+				ticket.Holder.Producer,
+				ticket.Holder.Subject,
+				ticket.Holder.Process.Host,
+				ticket.Holder.Process.PID,
+				formatTime(ticket.EnqueuedAt),
+				formatTime(ticket.ExpiresAt),
+				state,
+			)
+		}
+		if err := tw.Flush(); err != nil {
+			return fail(stderr, err)
+		}
 	}
 	return 0
 }
@@ -689,6 +729,7 @@ func cmdHistory(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	var resources stringList
 	fs.Var(&resources, "resource", "resource filter (repeatable)")
 	leaseID := fs.String("lease", "", "lease filter")
+	ticketID := fs.String("ticket", "", "queue ticket filter")
 	subject := fs.String("subject", "", "subject filter")
 	limit := fs.Int("limit", 0, "return at most the most recent N rows")
 	jsonOut := fs.Bool("json", false, "print JSON")
@@ -717,6 +758,7 @@ func cmdHistory(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		Until:     until,
 		Resources: resources,
 		LeaseID:   *leaseID,
+		TicketID:  *ticketID,
 		Subject:   *subject,
 		Limit:     *limit,
 	})
@@ -735,7 +777,7 @@ func cmdHistory(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			fmt.Fprintln(stdout, "no transitions recorded")
 		} else {
 			tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "SEQ\tTIME\tOP\tLEASE\tRESOURCES\tPRODUCER\tSUBJECT")
+			fmt.Fprintln(tw, "SEQ\tTIME\tOP\tLEASE\tTICKET\tRESOURCES\tPRODUCER\tSUBJECT")
 			for _, row := range rows {
 				producer := ""
 				subject := ""
@@ -746,11 +788,12 @@ func cmdHistory(ctx context.Context, args []string, stdout, stderr io.Writer) in
 					producer = row.By.Producer
 					subject = row.By.Subject
 				}
-				fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 					row.Seq,
 					formatTime(row.TS),
 					row.Op,
 					row.LeaseID,
+					row.TicketID,
 					strings.Join(row.Resources, ","),
 					producer,
 					subject,
@@ -875,6 +918,7 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	} else {
 		fmt.Fprintf(stdout, "state sequence: %d\n", report.StateSeq)
 		fmt.Fprintf(stdout, "leases: %d (%d expired, %d suspect)\n", report.Leases, report.Expired, report.Suspect)
+		fmt.Fprintf(stdout, "waiters: %d (%d expired)\n", report.Waiters, report.ExpiredWaiters)
 		fmt.Fprintf(stdout, "history files: %d\n", len(report.History))
 		if report.Fixed > 0 {
 			fmt.Fprintf(stdout, "fixed: %d\n", report.Fixed)

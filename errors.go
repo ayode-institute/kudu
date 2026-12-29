@@ -43,6 +43,15 @@ var (
 	ErrHistory = errors.New("kudu: history error")
 	// ErrDenied classifies a refused acquisition.
 	ErrDenied = errors.New("kudu: resources are held")
+	// ErrQueueRequired classifies a direct acquisition refused because an
+	// overlapping queued ticket is ahead of it.
+	ErrQueueRequired = errors.New("kudu: resources are queue-governed; enqueue to wait")
+	// ErrWaitNotFound reports an unknown queue ticket identifier.
+	ErrWaitNotFound = errors.New("kudu: queue ticket not found")
+	// ErrWaitExpired reports a queue ticket that is no longer waiting.
+	ErrWaitExpired = errors.New("kudu: queue ticket expired or no longer queued")
+	// ErrWaitTokenMismatch reports a queue ticket token that does not match.
+	ErrWaitTokenMismatch = errors.New("kudu: queue ticket token does not match")
 	// ErrReclaim classifies a refused reclaim: the named lease is absent, is not
 	// the blocker, or is not suspect.
 	ErrReclaim = errors.New("kudu: reclaim refused")
@@ -96,3 +105,29 @@ func (e *DeniedError) Error() string {
 
 // Unwrap allows errors.Is(err, ErrDenied).
 func (e *DeniedError) Unwrap() error { return ErrDenied }
+
+// QueueRequiredError reports the queued tickets that make the requested
+// resources queue-governed. A direct acquisition must wait behind them (or
+// enqueue) rather than bypassing FIFO.
+type QueueRequiredError struct {
+	Waiters []WaitTicketView `json:"waiters,omitempty"`
+}
+
+func (e *QueueRequiredError) Error() string {
+	if len(e.Waiters) == 0 {
+		return ErrQueueRequired.Error()
+	}
+	parts := make([]string, 0, len(e.Waiters))
+	for _, waiter := range e.Waiters {
+		who := waiter.Holder.Producer
+		if who == "" {
+			who = "unknown producer"
+		}
+		parts = append(parts, fmt.Sprintf("%s queued by %s (ticket %s, expires %s)",
+			strings.Join(waiter.Resources, ","), who, waiter.ID, waiter.ExpiresAt.UTC().Format(time.RFC3339)))
+	}
+	return ErrQueueRequired.Error() + ": " + strings.Join(parts, "; ")
+}
+
+// Unwrap allows errors.Is(err, ErrQueueRequired).
+func (e *QueueRequiredError) Unwrap() error { return ErrQueueRequired }

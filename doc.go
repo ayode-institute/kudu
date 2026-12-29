@@ -5,8 +5,10 @@
 // https://ayode.institute
 
 // Package kudu provides durable, auditable claims over named resources: leases
-// bounded by time, and locks bounded by their holder until released or broken
-// by evidence.
+// bounded by time, locks bounded by their holder until released or broken by
+// evidence, and FIFO queue tickets for contended acquisition. Expired or
+// provably dead claims are cleaned lazily when an acquisition or dequeue runs;
+// there is no background reaper.
 //
 // A Client keeps one live claim document in a mounted Sassaby filesystem and
 // its audit history as append-only JSONL segments in a configured flat history

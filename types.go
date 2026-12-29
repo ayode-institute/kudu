@@ -9,8 +9,13 @@ package kudu
 import "time"
 
 const (
-	// StateFormat is the format identifier of the live document.
-	StateFormat = "kudu-lock/v1"
+	// StateFormat is the format identifier of the live document. Version 2
+	// adds the queued-ticket list, which older writers would drop silently; an
+	// older client refuses this format instead of overwriting the queue.
+	StateFormat = "kudu-lock/v2"
+	// legacyStateFormat is the pre-queue live document format. A v2 writer
+	// reads it, keeps every valid row, and upgrades it on its next write.
+	legacyStateFormat = "kudu-lock/v1"
 	// HistoryFormat is the format identifier of one history row.
 	HistoryFormat = "kudu-history/v1"
 	// Version is the library version written into the document and rows.
@@ -38,8 +43,17 @@ const (
 	// MaxSuspectAfter is the longest accepted suspect window per heartbeat.
 	MaxSuspectAfter = 24 * time.Hour
 
-	// RecentLimit bounds the transition window kept in the live document.
-	RecentLimit = 256
+	// DefaultRecentLimit is the transition window kept in the live document
+	// when neither Options.RecentLimit nor ~/.config/kudu/config.json sets one.
+	DefaultRecentLimit = 32
+	// MinRecentLimit is the smallest accepted recent transition window.
+	MinRecentLimit = 1
+	// MaxRecentLimit is the largest accepted recent transition window. It also
+	// bounds legacy documents, which are trimmed on their next write.
+	MaxRecentLimit = 1024
+	// RecentLimit is the historical name of the default recent window.
+	// Deprecated: use DefaultRecentLimit, Options.RecentLimit or config.json.
+	RecentLimit = DefaultRecentLimit
 	// MaxResources bounds the number of resources one lease may name.
 	MaxResources = 128
 	// MaxResourceBytes bounds one resource name.
@@ -64,9 +78,16 @@ const (
 	EvidenceOperator      = "operator"
 )
 
+// Removal reasons recorded on expire and cancel transitions.
+const (
+	ReasonExpired  = "expired"
+	ReasonCanceled = "canceled"
+)
+
 // Process is the operating-system identity of a caller, recorded at the time
-// of a claim. PID, boot ID and process start ticks together allow a later
-// reader to distinguish this process from a later process that reused the PID.
+// of a claim or queued request. PID, boot ID and process start ticks together
+// allow a later reader to distinguish this process from a later process that
+// reused the PID.
 type Process struct {
 	Host       string `json:"host,omitempty"`
 	PID        int    `json:"pid"`
@@ -167,7 +188,9 @@ type StateRef struct {
 }
 
 // Transition is one history row. Op is one of genesis, acquire, renew,
-// release, shrink, expire, suspect or break.
+// release, shrink, expand, expire, suspect, break, enqueue or cancel.
+// A queued ticket is named by TicketID; a claim records both the ticket and
+// the lease minted from it.
 type Transition struct {
 	Format    string            `json:"format"`
 	Seq       uint64            `json:"seq"`
@@ -175,6 +198,8 @@ type Transition struct {
 	Op        string            `json:"op"`
 	Mode      string            `json:"mode,omitempty"`
 	LeaseID   string            `json:"leaseId,omitempty"`
+	TicketID  string            `json:"ticketId,omitempty"`
+	Reason    string            `json:"reason,omitempty"`
 	Resources []string          `json:"resources,omitempty"`
 	Remaining []string          `json:"remaining,omitempty"`
 	Holder    *Holder           `json:"holder,omitempty"`
@@ -185,6 +210,38 @@ type Transition struct {
 	Fence     Fences            `json:"fence,omitempty"`
 	By        *By               `json:"by,omitempty"`
 	Evidence  *Evidence         `json:"evidence,omitempty"`
+}
+
+// WaitTicket is one queued acquisition request. It carries the requester's
+// Process identity, the normalized resource set, the requested claim mode and
+// lifetime, and a renewable wait TTL. Only the holder token (stored as a hash)
+// can renew, cancel or claim it; a successful claim mints a fresh lease.
+type WaitTicket struct {
+	ID                  string            `json:"ticketId"`
+	TokenHash           string            `json:"tokenHash"`
+	Order               uint64            `json:"order"`
+	Resources           []string          `json:"resources"`
+	Holder              Holder            `json:"holder"`
+	Purpose             string            `json:"purpose,omitempty"`
+	Labels              map[string]string `json:"labels,omitempty"`
+	Mode                string            `json:"mode,omitempty"`
+	LeaseTTLSeconds     int               `json:"leaseTtlSeconds,omitempty"`
+	SuspectAfterSeconds int               `json:"suspectAfterSeconds,omitempty"`
+	RequestedAt         time.Time         `json:"requestedAt"`
+	EnqueuedAt          time.Time         `json:"enqueuedAt"`
+	RenewedAt           time.Time         `json:"renewedAt"`
+	ExpiresAt           time.Time         `json:"expiresAt"`
+	WaitTTLSeconds      int               `json:"waitTtlSeconds"`
+	RenewalCount        uint64            `json:"renewalCount"`
+	IdempotencyKey      string            `json:"idempotencyKey,omitempty"`
+}
+
+// WaitTicketView is a ticket with its current FIFO position and validity,
+// without its token hash.
+type WaitTicketView struct {
+	WaitTicket
+	Position int  `json:"position"`
+	Expired  bool `json:"expired"`
 }
 
 // Policy bounds lifetimes and sets per-resource capacity.
@@ -214,6 +271,7 @@ type State struct {
 	Policy    Policy        `json:"policy"`
 	Fences    Fences        `json:"fences,omitempty"`
 	Leases    []Lease       `json:"leases"`
+	Waiters   []WaitTicket  `json:"waiters"`
 	Recent    []Transition  `json:"recent"`
 	History   HistoryPolicy `json:"history"`
 }
@@ -229,14 +287,15 @@ type LeaseView struct {
 
 // Status is the current document and its leases.
 type Status struct {
-	Format    string        `json:"format"`
-	Seq       uint64        `json:"seq"`
-	WriteID   string        `json:"writeId"`
-	WrittenAt time.Time     `json:"writtenAt"`
-	Policy    Policy        `json:"policy"`
-	History   HistoryPolicy `json:"history"`
-	Leases    []LeaseView   `json:"leases"`
-	Recent    []Transition  `json:"recent,omitempty"`
+	Format    string           `json:"format"`
+	Seq       uint64           `json:"seq"`
+	WriteID   string           `json:"writeId"`
+	WrittenAt time.Time        `json:"writtenAt"`
+	Policy    Policy           `json:"policy"`
+	History   HistoryPolicy    `json:"history"`
+	Leases    []LeaseView      `json:"leases"`
+	Waiters   []WaitTicketView `json:"waiters"`
+	Recent    []Transition     `json:"recent,omitempty"`
 }
 
 // VerifyResult answers whether a lease currently holds the requested resources.
@@ -274,15 +333,17 @@ type HistoryFile struct {
 
 // DoctorReport is the result of a consistency check.
 type DoctorReport struct {
-	OK       bool          `json:"ok"`
-	StateSeq uint64        `json:"stateSeq,omitempty"`
-	Leases   int           `json:"leases"`
-	Expired  int           `json:"expired"`
-	Suspect  int           `json:"suspect,omitempty"`
-	History  []HistoryFile `json:"history,omitempty"`
-	Missing  []uint64      `json:"missingSeqs,omitempty"`
-	Fixed    int           `json:"fixed,omitempty"`
-	Findings []string      `json:"findings,omitempty"`
+	OK             bool          `json:"ok"`
+	StateSeq       uint64        `json:"stateSeq,omitempty"`
+	Leases         int           `json:"leases"`
+	Expired        int           `json:"expired"`
+	Suspect        int           `json:"suspect,omitempty"`
+	Waiters        int           `json:"waiters,omitempty"`
+	ExpiredWaiters int           `json:"expiredWaiters,omitempty"`
+	History        []HistoryFile `json:"history,omitempty"`
+	Missing        []uint64      `json:"missingSeqs,omitempty"`
+	Fixed          int           `json:"fixed,omitempty"`
+	Findings       []string      `json:"findings,omitempty"`
 }
 
 // ReclaimView says whether a lease may be reclaimed and what evidence would be

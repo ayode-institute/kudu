@@ -63,13 +63,19 @@ func (p Policy) checkTTL(seconds int) error {
 	return nil
 }
 
+// claimMode reads a claim mode. An empty mode is a lease written before modes
+// existed and stays a lease.
+func claimMode(mode string) string {
+	if mode == "" {
+		return ModeLease
+	}
+	return mode
+}
+
 // leaseMode reads a lease's mode. An empty mode is a lease written before modes
 // existed and stays a lease.
 func leaseMode(lease Lease) string {
-	if lease.Mode == "" {
-		return ModeLease
-	}
-	return lease.Mode
+	return claimMode(lease.Mode)
 }
 
 // modeLabel is the mode to record on a history row: empty for a lease, the
@@ -126,7 +132,7 @@ func decodeState(data []byte) (*State, error) {
 	if err := json.Unmarshal(trimmed, &st); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCorruptState, err)
 	}
-	if st.Format != StateFormat {
+	if st.Format != StateFormat && st.Format != legacyStateFormat {
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedState, st.Format)
 	}
 	return &st, nil
@@ -135,6 +141,9 @@ func decodeState(data []byte) (*State, error) {
 func encodeState(st *State) ([]byte, error) {
 	if st.Leases == nil {
 		st.Leases = []Lease{}
+	}
+	if st.Waiters == nil {
+		st.Waiters = []WaitTicket{}
 	}
 	if st.Recent == nil {
 		st.Recent = []Transition{}
@@ -169,7 +178,36 @@ func (s *State) removeLease(id string) *Lease {
 	return nil
 }
 
-func addTransition(s *State, fromVersion string, row Transition) Transition {
+func (s *State) waiter(id string) *WaitTicket {
+	for i := range s.Waiters {
+		if s.Waiters[i].ID == id {
+			return &s.Waiters[i]
+		}
+	}
+	return nil
+}
+
+func (s *State) waiterIndex(id string) int {
+	for i := range s.Waiters {
+		if s.Waiters[i].ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *State) removeWaiter(id string) *WaitTicket {
+	for i := range s.Waiters {
+		if s.Waiters[i].ID == id {
+			ticket := s.Waiters[i]
+			s.Waiters = append(s.Waiters[:i], s.Waiters[i+1:]...)
+			return &ticket
+		}
+	}
+	return nil
+}
+
+func (c *Client) addTransition(s *State, fromVersion string, row Transition) Transition {
 	s.Seq++
 	row.Format = HistoryFormat
 	row.Seq = s.Seq
@@ -177,19 +215,23 @@ func addTransition(s *State, fromVersion string, row Transition) Transition {
 	row.StateRef.WriteID = s.WriteID
 	row.StateRef.FromVersion = fromVersion
 	s.Recent = append(s.Recent, row)
-	trimRecent(s)
+	c.trimRecent(s)
 	return row
 }
 
-func trimRecent(s *State) {
-	if len(s.Recent) <= RecentLimit {
+func (c *Client) trimRecent(s *State) {
+	limit := c.recentLimit
+	if limit <= 0 {
+		limit = DefaultRecentLimit
+	}
+	if len(s.Recent) <= limit {
 		return
 	}
-	s.Recent = append([]Transition(nil), s.Recent[len(s.Recent)-RecentLimit:]...)
+	s.Recent = append([]Transition(nil), s.Recent[len(s.Recent)-limit:]...)
 }
 
 func validateState(st *State, now time.Time) error {
-	if st.Format != StateFormat {
+	if st.Format != StateFormat && st.Format != legacyStateFormat {
 		return fmt.Errorf("%w: %q", ErrUnsupportedState, st.Format)
 	}
 	if st.Seq == 0 {
@@ -312,11 +354,79 @@ func validateState(st *State, now time.Time) error {
 				ErrCorruptState, resource, count, st.Policy.capacity(resource))
 		}
 	}
+	var previousOrder uint64
+	for i := range st.Waiters {
+		ticket := &st.Waiters[i]
+		if ticket.ID == "" || ids[ticket.ID] {
+			return fmt.Errorf("%w: duplicate or empty ticket id %q", ErrCorruptState, ticket.ID)
+		}
+		ids[ticket.ID] = true
+		if ticket.Order == 0 || ticket.Order <= previousOrder {
+			return fmt.Errorf("%w: ticket %s order is not increasing", ErrCorruptState, ticket.ID)
+		}
+		if ticket.Order > st.Seq {
+			return fmt.Errorf("%w: ticket %s order is ahead of the state sequence", ErrCorruptState, ticket.ID)
+		}
+		previousOrder = ticket.Order
+		if !validTokenHash(ticket.TokenHash) {
+			return fmt.Errorf("%w: ticket %s has an invalid token hash", ErrCorruptState, ticket.ID)
+		}
+		normalized, err := NormalizeResources(ticket.Resources)
+		if err != nil {
+			return fmt.Errorf("%w: ticket %s: %v", ErrCorruptState, ticket.ID, err)
+		}
+		if !sameStrings(ticket.Resources, normalized) {
+			return fmt.Errorf("%w: ticket %s resources are not canonical", ErrCorruptState, ticket.ID)
+		}
+		switch claimMode(ticket.Mode) {
+		case ModeLease:
+			if ticket.LeaseTTLSeconds <= 0 || ticket.SuspectAfterSeconds != 0 {
+				return fmt.Errorf("%w: ticket %s has invalid lease timing", ErrCorruptState, ticket.ID)
+			}
+		case ModeLock:
+			if ticket.SuspectAfterSeconds <= 0 || ticket.LeaseTTLSeconds != 0 {
+				return fmt.Errorf("%w: ticket %s has invalid lock timing", ErrCorruptState, ticket.ID)
+			}
+		default:
+			return fmt.Errorf("%w: ticket %s has mode %q", ErrCorruptState, ticket.ID, ticket.Mode)
+		}
+		if strings.TrimSpace(ticket.Holder.Producer) == "" {
+			return fmt.Errorf("%w: ticket %s has no producer", ErrCorruptState, ticket.ID)
+		}
+		for field, value := range map[string]string{
+			"producer": ticket.Holder.Producer,
+			"subject":  ticket.Holder.Subject,
+			"run":      ticket.Holder.Run,
+			"instance": ticket.Holder.Instance,
+		} {
+			if err := validateText(field, value, MaxIdentityBytes); err != nil {
+				return err
+			}
+		}
+		if err := validateLabels(ticket.Holder.Labels); err != nil {
+			return err
+		}
+		if err := validProcess(ticket.Holder.Process); err != nil {
+			return fmt.Errorf("%w: ticket %s: %v", ErrCorruptState, ticket.ID, err)
+		}
+		if err := validateText("purpose", ticket.Purpose, MaxPurposeBytes); err != nil {
+			return err
+		}
+		if err := validateLabels(ticket.Labels); err != nil {
+			return err
+		}
+		if err := validateText("idempotency key", ticket.IdempotencyKey, MaxIdentityBytes); err != nil {
+			return err
+		}
+		if ticket.RequestedAt.IsZero() || ticket.EnqueuedAt.IsZero() || ticket.RenewedAt.IsZero() || ticket.WaitTTLSeconds <= 0 || !ticket.ExpiresAt.After(ticket.RenewedAt) {
+			return fmt.Errorf("%w: ticket %s has incomplete timing", ErrCorruptState, ticket.ID)
+		}
+	}
 	if len(st.Recent) == 0 {
 		return fmt.Errorf("%w: transition window is empty", ErrCorruptState)
 	}
-	if len(st.Recent) > RecentLimit {
-		return fmt.Errorf("%w: transition window exceeds %d rows", ErrCorruptState, RecentLimit)
+	if len(st.Recent) > MaxRecentLimit {
+		return fmt.Errorf("%w: transition window exceeds %d rows", ErrCorruptState, MaxRecentLimit)
 	}
 	var previous uint64
 	for i, row := range st.Recent {
@@ -395,4 +505,14 @@ func leaseView(lease Lease, now time.Time) LeaseView {
 		remaining = int64(lease.ExpiresAt.Sub(now) / time.Second)
 	}
 	return LeaseView{Lease: lease, Valid: !expired, Expired: expired, RemainingSeconds: remaining}
+}
+
+func waitTicketView(ticket WaitTicket, position int, now time.Time) WaitTicketView {
+	// The token hash never leaves the store, in any view.
+	ticket.TokenHash = ""
+	return WaitTicketView{
+		WaitTicket: ticket,
+		Position:   position,
+		Expired:    !ticket.ExpiresAt.After(now),
+	}
 }

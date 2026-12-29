@@ -222,3 +222,153 @@ func TestRealMountConcurrentAcquire(t *testing.T) {
 		t.Fatalf("state holds %d leases, want 1", len(status.Leases))
 	}
 }
+
+func TestRealMountQueueFIFO(t *testing.T) {
+	root := mountSassaby(t)
+	historyDir := filepath.Join(t.TempDir(), "history")
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	client, err := OpenSassaby(root, Options{HistoryDir: historyDir, ConfigPath: configPath})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := client.Init(context.Background()); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	holder, err := client.Acquire(context.Background(), AcquireRequest{
+		Resources: []string{"alpha"}, TTL: 10 * time.Minute,
+		Holder: HolderInput{Producer: "holder"},
+	})
+	if err != nil {
+		t.Fatalf("holder acquire: %v", err)
+	}
+	w1, err := client.Enqueue(context.Background(), EnqueueRequest{
+		Resources: []string{"alpha"}, TTL: 10 * time.Minute, WaitTTL: 10 * time.Minute,
+		Holder: HolderInput{Producer: "worker-1"},
+	})
+	if err != nil {
+		t.Fatalf("enqueue w1: %v", err)
+	}
+	w2, err := client.Enqueue(context.Background(), EnqueueRequest{
+		Resources: []string{"alpha"}, TTL: 10 * time.Minute, WaitTTL: 10 * time.Minute,
+		Holder: HolderInput{Producer: "worker-2"},
+	})
+	if err != nil {
+		t.Fatalf("enqueue w2: %v", err)
+	}
+	_, err = client.Acquire(context.Background(), AcquireRequest{
+		Resources: []string{"alpha"}, TTL: 10 * time.Minute,
+		Holder: HolderInput{Producer: "direct"},
+	})
+	if !errors.Is(err, ErrQueueRequired) {
+		t.Fatalf("direct acquire behind queue = %v, want ErrQueueRequired", err)
+	}
+	if _, err := client.Release(context.Background(), ReleaseRequest{LeaseID: holder.Lease.ID, Token: holder.Token}); err != nil {
+		t.Fatalf("release holder: %v", err)
+	}
+	pending, err := client.Claim(context.Background(), ClaimRequest{TicketID: w2.Ticket.ID, Token: w2.Token})
+	if err != nil || pending.Granted || pending.WaitersAhead != 1 {
+		t.Fatalf("second claim = %+v, %v; want pending behind w1", pending, err)
+	}
+	first, err := client.Claim(context.Background(), ClaimRequest{TicketID: w1.Ticket.ID, Token: w1.Token})
+	if err != nil || !first.Granted {
+		t.Fatalf("first claim = %+v, %v", first, err)
+	}
+	pending, err = client.Claim(context.Background(), ClaimRequest{TicketID: w2.Ticket.ID, Token: w2.Token})
+	if err != nil || pending.Granted || len(pending.Blockers) == 0 {
+		t.Fatalf("second claim behind first lease = %+v, %v", pending, err)
+	}
+	if _, err := client.Release(context.Background(), ReleaseRequest{LeaseID: first.Lease.ID, Token: first.Token}); err != nil {
+		t.Fatalf("release first: %v", err)
+	}
+	second, err := client.Claim(context.Background(), ClaimRequest{TicketID: w2.Ticket.ID, Token: w2.Token})
+	if err != nil || !second.Granted {
+		t.Fatalf("second claim after release = %+v, %v", second, err)
+	}
+	report, err := client.Doctor(context.Background(), DoctorOptions{})
+	if err != nil || !report.OK {
+		t.Fatalf("doctor = %+v, %v", report, err)
+	}
+}
+
+func TestRealMountConcurrentQueueEnqueue(t *testing.T) {
+	root := mountSassaby(t)
+	historyDir := filepath.Join(t.TempDir(), "history")
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	client, err := OpenSassaby(root, Options{HistoryDir: historyDir, ConfigPath: configPath})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := client.Init(context.Background()); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	const contenders = 6
+	var wg sync.WaitGroup
+	results := make(chan EnqueueResult, contenders)
+	errs := make(chan error, contenders)
+	for i := 0; i < contenders; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			other, err := OpenSassaby(root, Options{HistoryDir: historyDir, ConfigPath: configPath})
+			if err != nil {
+				errs <- err
+				return
+			}
+			result, err := other.Enqueue(context.Background(), EnqueueRequest{
+				Resources: []string{"alpha"}, TTL: 10 * time.Minute, WaitTTL: 10 * time.Minute,
+				Holder: HolderInput{Producer: "worker-" + string(rune('a'+n))},
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			results <- result
+		}(i)
+	}
+	wg.Wait()
+	close(results)
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent enqueue: %v", err)
+	}
+	tokens := make(map[string]string)
+	for result := range results {
+		tokens[result.Ticket.ID] = result.Token
+	}
+	if len(tokens) != contenders {
+		t.Fatalf("queue tickets = %d, want %d", len(tokens), contenders)
+	}
+	status, err := client.Status(context.Background(), StatusRequest{IncludeIDs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Waiters) != contenders {
+		t.Fatalf("status waiters = %d, want %d", len(status.Waiters), contenders)
+	}
+	for i, waiter := range status.Waiters {
+		if waiter.Position != i+1 {
+			t.Fatalf("waiter %d position = %d", i, waiter.Position)
+		}
+		if tokens[waiter.ID] == "" {
+			t.Fatalf("waiter %s has no matching token", waiter.ID)
+		}
+	}
+	head := status.Waiters[0]
+	grant, err := client.Claim(context.Background(), ClaimRequest{TicketID: head.ID, Token: tokens[head.ID]})
+	if err != nil || !grant.Granted {
+		t.Fatalf("head claim = %+v, %v", grant, err)
+	}
+	for _, waiter := range status.Waiters[1:] {
+		pending, err := client.Claim(context.Background(), ClaimRequest{TicketID: waiter.ID, Token: tokens[waiter.ID]})
+		if err != nil {
+			t.Fatalf("pending claim %s: %v", waiter.ID, err)
+		}
+		if pending.Granted || (pending.WaitersAhead == 0 && len(pending.Blockers) == 0) {
+			t.Fatalf("later waiter %s = %+v, want pending behind the queue or lease", waiter.ID, pending)
+		}
+	}
+	report, err := client.Doctor(context.Background(), DoctorOptions{})
+	if err != nil || !report.OK {
+		t.Fatalf("doctor = %+v, %v", report, err)
+	}
+}
