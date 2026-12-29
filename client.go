@@ -66,26 +66,49 @@ type Options struct {
 	// OnHistoryError receives a failed history append. The state write is
 	// authoritative; the row remains in the recent window for reconciliation.
 	OnHistoryError func(error)
+	// RecentLimit bounds the transition window kept in the live document.
+	// Zero reads ~/.config/kudu/config.json (default 32).
+	RecentLimit int
+	// ConfigPath overrides ~/.config/kudu/config.json. Tests and embedders use
+	// it to isolate configuration; zero selects the default path.
+	ConfigPath string
 }
 
 // Client reads and writes one lease document and its daily history.
 type Client struct {
-	backend Backend
-	history *flatHistory
-	opts    Options
+	backend     Backend
+	history     *flatHistory
+	opts        Options
+	recentLimit int
+	configErr   error
 }
 
-// OpenSassaby opens a Client rooted at a mounted Sassaby filesystem.
+// OpenSassaby opens a Client rooted at a mounted Sassaby filesystem. A
+// malformed or out-of-range config file is refused here.
 func OpenSassaby(root string, opts Options) (*Client, error) {
+	recentLimit, err := resolveRecentLimit(opts)
+	if err != nil {
+		return nil, err
+	}
 	backend, err := newSassabyBackend(root)
 	if err != nil {
 		return nil, err
 	}
-	return New(backend, opts), nil
+	return newClient(backend, opts, recentLimit, nil), nil
 }
 
-// New opens a Client over an arbitrary Backend.
+// New opens a Client over an arbitrary Backend. Configuration is resolved the
+// same way as OpenSassaby; an invalid config is returned by the first
+// operation because New has no error return.
 func New(backend Backend, opts Options) *Client {
+	recentLimit, configErr := resolveRecentLimit(opts)
+	if recentLimit == 0 {
+		recentLimit = DefaultRecentLimit
+	}
+	return newClient(backend, opts, recentLimit, configErr)
+}
+
+func newClient(backend Backend, opts Options, recentLimit int, configErr error) *Client {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
@@ -104,7 +127,10 @@ func New(backend Backend, opts Options) *Client {
 	if opts.Version == "" {
 		opts.Version = Version
 	}
-	client := &Client{backend: backend, opts: opts}
+	if recentLimit <= 0 {
+		recentLimit = DefaultRecentLimit
+	}
+	client := &Client{backend: backend, opts: opts, recentLimit: recentLimit, configErr: configErr}
 	if dir := strings.TrimSpace(opts.HistoryDir); dir != "" {
 		client.history = newFlatHistory(dir, opts.HistorySegmentMaxBytes, opts.HistorySegmentMaxRows)
 	}
@@ -247,6 +273,7 @@ type VerifyRequest struct {
 type StatusRequest struct {
 	Resources     []string
 	LeaseID       string
+	TicketID      string
 	IncludeRecent bool
 	// IncludeIDs returns every matching lease id. Off by default: an id is a
 	// bearer capability handed out at creation, so a listing anyone can read
@@ -284,6 +311,7 @@ type HistoryRequest struct {
 	Until     time.Time
 	Resources []string
 	LeaseID   string
+	TicketID  string
 	Subject   string
 	Limit     int
 }
@@ -407,6 +435,9 @@ func tokenMatches(hash, token string) bool {
 }
 
 func (c *Client) load() (*State, string, error) {
+	if c.configErr != nil {
+		return nil, "", c.configErr
+	}
 	data, version, err := c.backend.ReadTable(statePath)
 	if err != nil {
 		return nil, "", err
@@ -488,6 +519,7 @@ func (c *Client) update(ctx context.Context, mutate func(*State, string, time.Ti
 			}
 			return updateOutcome{State: st, Version: version}, nil
 		}
+		st.Format = StateFormat
 		st.WrittenAt = now
 		st.Writer = c.writer()
 		data, err := encodeState(st)
@@ -539,6 +571,9 @@ func (c *Client) Init(ctx context.Context) (State, error) {
 	if err := ctx.Err(); err != nil {
 		return State{}, err
 	}
+	if c.configErr != nil {
+		return State{}, c.configErr
+	}
 	if err := c.backend.Mkdir(leaseDir); err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			_, _, readErr := c.backend.ReadTable(statePath)
@@ -562,10 +597,11 @@ func (c *Client) Init(ctx context.Context) (State, error) {
 		Policy:    defaultPolicy(),
 		Fences:    Fences{},
 		Leases:    []Lease{},
+		Waiters:   []WaitTicket{},
 		Recent:    []Transition{},
 		History:   HistoryPolicy{},
 	}
-	addTransition(st, "", Transition{
+	c.addTransition(st, "", Transition{
 		TS: now,
 		Op: "genesis",
 		By: &By{Producer: "kudu-init", Process: c.process()},
@@ -658,8 +694,11 @@ func (c *Client) Acquire(ctx context.Context, req AcquireRequest) (Grant, error)
 	}
 	var grant *Grant
 	outcome, err := c.update(ctx, func(st *State, from string, now time.Time) ([]Transition, error) {
-		rows := c.evictExpired(st, from, now, holder)
+		rows := c.pruneClaims(st, from, now, holder)
 		rows = append(rows, c.observeLocks(st, from, now)...)
+		if blocking := overlappingWaitTicketViews(st, resources, now); len(blocking) > 0 {
+			return rows, &QueueRequiredError{Waiters: blocking}
+		}
 		seconds := ttlSeconds
 		if mode == ModeLock {
 			for _, resource := range resources {
@@ -731,7 +770,7 @@ func (c *Client) Acquire(ctx context.Context, req AcquireRequest) (Grant, error)
 				By:       byFor(holder, "reclaim: "+evidence.Kind),
 				Evidence: &evidence,
 			}
-			rows = append(rows, addTransition(st, from, row))
+			rows = append(rows, c.addTransition(st, from, row))
 		} else if blockers := blockersFor(st, resources, now); len(blockers) > 0 {
 			return rows, &DeniedError{Blockers: blockers}
 		}
@@ -800,7 +839,7 @@ func (c *Client) Acquire(ctx context.Context, req AcquireRequest) (Grant, error)
 			Timing:    timing,
 			Fence:     fences,
 		}
-		rows = append(rows, addTransition(st, from, row))
+		rows = append(rows, c.addTransition(st, from, row))
 		grant = &Grant{Lease: lease, Token: token}
 		return rows, nil
 	})
@@ -863,7 +902,7 @@ func (c *Client) Renew(ctx context.Context, req RenewRequest) (RenewResult, erro
 				},
 				Fence: fencesFor(lease.Resources),
 			}
-			return append(rows, addTransition(st, from, row)), nil
+			return append(rows, c.addTransition(st, from, row)), nil
 		}
 		if !lease.ExpiresAt.After(now) {
 			return nil, ErrLeaseExpired
@@ -899,7 +938,7 @@ func (c *Client) Renew(ctx context.Context, req RenewRequest) (RenewResult, erro
 			},
 			Fence: fencesFor(lease.Resources),
 		}
-		return append(rows, addTransition(st, from, row)), nil
+		return append(rows, c.addTransition(st, from, row)), nil
 	})
 	if err != nil {
 		return RenewResult{}, err
@@ -958,7 +997,7 @@ func (c *Client) Release(ctx context.Context, req ReleaseRequest) (ReleaseResult
 			},
 			Fence: fencesFor(removed.Resources),
 		}
-		return append(rows, addTransition(st, from, row)), nil
+		return append(rows, c.addTransition(st, from, row)), nil
 	})
 	if err != nil {
 		return ReleaseResult{}, err
@@ -1042,7 +1081,7 @@ func (c *Client) Break(ctx context.Context, req BreakRequest) (BreakResult, erro
 			By:       &By{Producer: actor.Producer, Subject: actor.Subject, Reason: reason, Process: actor.Process},
 			Evidence: &evidence,
 		}
-		return append(rows, addTransition(st, from, row)), nil
+		return append(rows, c.addTransition(st, from, row)), nil
 	})
 	if err != nil {
 		return BreakResult{}, err
@@ -1128,7 +1167,7 @@ func (c *Client) Shrink(ctx context.Context, req ShrinkRequest) (ShrinkResult, e
 				},
 				Fence: fences,
 			}
-			return append(rows, addTransition(st, from, row)), nil
+			return append(rows, c.addTransition(st, from, row)), nil
 		}
 		lease.Resources = keep
 		row := Transition{
@@ -1151,7 +1190,7 @@ func (c *Client) Shrink(ctx context.Context, req ShrinkRequest) (ShrinkResult, e
 			},
 			Fence: fences,
 		}
-		return append(rows, addTransition(st, from, row)), nil
+		return append(rows, c.addTransition(st, from, row)), nil
 	})
 	if err != nil {
 		return ShrinkResult{}, err
@@ -1183,7 +1222,6 @@ func (c *Client) Expand(ctx context.Context, req ExpandRequest) (ExpandResult, e
 	}
 	var added []string
 	outcome, err := c.update(ctx, func(st *State, from string, now time.Time) ([]Transition, error) {
-		rows := c.observeLocks(st, from, now)
 		lease := st.lease(req.LeaseID)
 		if lease == nil {
 			return nil, ErrLeaseNotFound
@@ -1191,8 +1229,12 @@ func (c *Client) Expand(ctx context.Context, req ExpandRequest) (ExpandResult, e
 		if !tokenMatches(lease.TokenHash, req.Token) {
 			return nil, ErrTokenMismatch
 		}
-		if leaseMode(*lease) != ModeLock && !lease.ExpiresAt.After(now) {
-			return nil, ErrLeaseExpired
+		leaseHolder := lease.Holder
+		rows := c.pruneClaims(st, from, now, leaseHolder)
+		rows = append(rows, c.observeLocks(st, from, now)...)
+		lease = st.lease(req.LeaseID)
+		if lease == nil || (leaseMode(*lease) != ModeLock && !lease.ExpiresAt.After(now)) {
+			return rows, ErrLeaseExpired
 		}
 		held := make(map[string]bool, len(lease.Resources))
 		for _, grant := range lease.Resources {
@@ -1207,19 +1249,22 @@ func (c *Client) Expand(ctx context.Context, req ExpandRequest) (ExpandResult, e
 		added = missing
 		if len(missing) == 0 {
 			// Every requested resource is already held: a no-op, with no history
-			// row to replay as a change.
-			return nil, nil
+			// row to replay as a change (unless lazy cleanup produced rows).
+			return rows, nil
+		}
+		if blocking := overlappingWaitTicketViews(st, missing, now); len(blocking) > 0 {
+			return rows, &QueueRequiredError{Waiters: blocking}
 		}
 		if leaseMode(*lease) == ModeLock {
 			for _, resource := range missing {
 				if st.Policy.capacity(resource) != 1 {
-					return nil, fmt.Errorf("%w: lock resource %q has capacity %d; a lock is exclusive",
+					return rows, fmt.Errorf("%w: lock resource %q has capacity %d; a lock is exclusive",
 						ErrInvalidRequest, resource, st.Policy.capacity(resource))
 				}
 			}
 		}
 		if blockers := blockersForExcept(st, missing, lease.ID, now); len(blockers) > 0 {
-			return nil, &DeniedError{Blockers: blockers}
+			return rows, &DeniedError{Blockers: blockers}
 		}
 		if st.Fences == nil {
 			st.Fences = Fences{}
@@ -1255,7 +1300,7 @@ func (c *Client) Expand(ctx context.Context, req ExpandRequest) (ExpandResult, e
 			},
 			Fence: fences,
 		}
-		return append(rows, addTransition(st, from, row)), nil
+		return append(rows, c.addTransition(st, from, row)), nil
 	})
 	if err != nil {
 		return ExpandResult{}, err
@@ -1326,11 +1371,13 @@ func (c *Client) Status(ctx context.Context, req StatusRequest) (Status, error) 
 	}
 	now := c.now()
 	var resources map[string]bool
+	var resourceFilter []string
 	if len(req.Resources) > 0 {
 		normalized, err := NormalizeResources(req.Resources)
 		if err != nil {
 			return Status{}, err
 		}
+		resourceFilter = normalized
 		resources = make(map[string]bool, len(normalized))
 		for _, resource := range normalized {
 			resources[resource] = true
@@ -1338,6 +1385,9 @@ func (c *Client) Status(ctx context.Context, req StatusRequest) (Status, error) 
 	}
 	views := make([]LeaseView, 0, len(st.Leases))
 	for _, lease := range st.Leases {
+		if req.TicketID != "" {
+			continue
+		}
 		if req.LeaseID != "" && lease.ID != req.LeaseID {
 			continue
 		}
@@ -1372,6 +1422,22 @@ func (c *Client) Status(ctx context.Context, req StatusRequest) (Status, error) 
 			views[index].ID = ""
 		}
 	}
+	waiters := make([]WaitTicketView, 0, len(st.Waiters))
+	if req.LeaseID == "" {
+		for index, ticket := range st.Waiters {
+			if req.TicketID != "" && ticket.ID != req.TicketID {
+				continue
+			}
+			if resourceFilter != nil && !resourcesOverlap(ticket.Resources, resourceFilter) {
+				continue
+			}
+			view := waitTicketView(ticket, index+1, now)
+			if req.TicketID == "" && !req.IncludeIDs && !req.Holder.matches(ticket.Holder) {
+				view.ID = ""
+			}
+			waiters = append(waiters, view)
+		}
+	}
 	status := Status{
 		Format:    st.Format,
 		Seq:       st.Seq,
@@ -1380,6 +1446,7 @@ func (c *Client) Status(ctx context.Context, req StatusRequest) (Status, error) 
 		Policy:    st.Policy,
 		History:   st.History,
 		Leases:    views,
+		Waiters:   waiters,
 	}
 	if req.IncludeRecent {
 		status.Recent = st.Recent
@@ -1480,6 +1547,9 @@ func (c *Client) History(ctx context.Context, req HistoryRequest) ([]Transition,
 		if req.LeaseID != "" && row.LeaseID != req.LeaseID {
 			continue
 		}
+		if req.TicketID != "" && row.TicketID != req.TicketID {
+			continue
+		}
 		if req.Subject != "" {
 			matched := false
 			if row.Holder != nil && row.Holder.Subject == req.Subject {
@@ -1570,6 +1640,12 @@ func (c *Client) Doctor(ctx context.Context, req DoctorOptions) (DoctorReport, e
 	now := c.now()
 	report.StateSeq = st.Seq
 	report.Leases = len(st.Leases)
+	report.Waiters = len(st.Waiters)
+	for _, ticket := range st.Waiters {
+		if !ticket.ExpiresAt.After(now) {
+			report.ExpiredWaiters++
+		}
+	}
 	for _, lease := range st.Leases {
 		if leaseMode(lease) == ModeLock {
 			if leaseView(lease, now).Suspect {
@@ -1704,49 +1780,6 @@ func (c *Client) buildHolder(in HolderInput) (Holder, error) {
 	return holder, nil
 }
 
-func (c *Client) evictExpired(st *State, from string, now time.Time, detector Holder) []Transition {
-	var rows []Transition
-	kept := st.Leases[:0]
-	for _, lease := range st.Leases {
-		if leaseMode(lease) == ModeLock {
-			// A lock is never freed by time. Its suspect transition is recorded
-			// by observeLocks; the row itself stays until release or break.
-			kept = append(kept, lease)
-			continue
-		}
-		if lease.ExpiresAt.After(now) {
-			kept = append(kept, lease)
-			continue
-		}
-		holder := lease.Holder
-		row := Transition{
-			TS:        now,
-			Op:        "expire",
-			LeaseID:   lease.ID,
-			Resources: resourceNames(lease.Resources),
-			Holder:    &holder,
-			Purpose:   lease.Purpose,
-			Labels:    lease.Labels,
-			Timing: Timing{
-				AcquiredAt: lease.AcquiredAt,
-				RenewedAt:  lease.RenewedAt,
-				ExpiresAt:  lease.ExpiresAt,
-				ReleasedAt: now,
-				TTLSeconds: lease.TTLSeconds,
-				HoldMillis: elapsedMillis(now, lease.AcquiredAt),
-			},
-			By: &By{
-				Producer: detector.Producer,
-				Subject:  detector.Subject,
-				Process:  detector.Process,
-			},
-		}
-		rows = append(rows, addTransition(st, from, row))
-	}
-	st.Leases = kept
-	return rows
-}
-
 // observeLocks marks a lock suspect once its heartbeat window has passed and
 // records the transition. A suspect lock keeps blocking: time never frees it.
 func (c *Client) observeLocks(st *State, from string, now time.Time) []Transition {
@@ -1775,7 +1808,7 @@ func (c *Client) observeLocks(st *State, from string, now time.Time) []Transitio
 			Fence: fencesFor(lease.Resources),
 			By:    &By{Producer: "kudu-observer", Process: c.process()},
 		}
-		rows = append(rows, addTransition(st, from, row))
+		rows = append(rows, c.addTransition(st, from, row))
 	}
 	return rows
 }

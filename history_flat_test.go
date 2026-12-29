@@ -28,7 +28,8 @@ func testFlatClient(t *testing.T, historyDir string, maxBytes int64, maxRows int
 	fake := newFakeBackend()
 	client := New(fake, Options{
 		Now:                    func() time.Time { return *clock },
-		Process:                Process{Host: "alpha-host", PID: 4242, UID: 1000, GID: 1000, BootID: "boot-test"},
+		Process:                testProcess(),
+		ConfigPath:             t.TempDir() + "/config.json",
 		MaxRetries:             5,
 		RetryDelay:             time.Millisecond,
 		HistoryDir:             historyDir,
@@ -380,7 +381,8 @@ func TestFlatHistoryReadsLegacyAndWritesFlat(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "history")
 	client := New(fake, Options{
 		Now:        func() time.Time { return *clock },
-		Process:    Process{Host: "alpha-host", PID: 4242, UID: 1000, GID: 1000, BootID: "boot-test"},
+		Process:    testProcess(),
+		ConfigPath: t.TempDir() + "/config.json",
 		MaxRetries: 5, RetryDelay: time.Millisecond,
 		HistoryDir: dir,
 	})

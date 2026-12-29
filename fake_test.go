@@ -32,6 +32,18 @@ type fakeBackend struct {
 	casCalls   int
 }
 
+// testProcess is a deterministic host/boot identity whose pid and start ticks
+// belong to the running test process, so lazy dead-process checks keep test
+// leases alive while they are expected to hold.
+func testProcess() Process {
+	p := currentProcess()
+	p.Host = "alpha-host"
+	p.BootID = "boot-test"
+	p.UID = 1000
+	p.GID = 1000
+	return p
+}
+
 func newFakeBackend() *fakeBackend {
 	return &fakeBackend{tables: map[string]*fakeTable{}, dirs: map[string]bool{}}
 }

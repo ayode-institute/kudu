@@ -79,28 +79,52 @@ func validProcess(p Process) error {
 	return nil
 }
 
+// processDeathReason returns the verified proof that an observed process is
+// gone from this host, or the empty string when Kudu cannot prove it. A
+// different host is unverifiable and left to expiry or explicit cancellation;
+// a changed boot on the same host proves every process from the old boot gone;
+// on the same boot an absent PID or a different start-time value (PID reuse)
+// proves the original requester gone. Missing legacy fields are never guessed.
+func processDeathReason(holder, self Process) string {
+	if holder.Host == "" || self.Host == "" || holder.Host != self.Host {
+		return ""
+	}
+	if holder.BootID == "" || self.BootID == "" {
+		return ""
+	}
+	if holder.BootID != self.BootID {
+		return EvidenceBootChanged
+	}
+	if holder.PID <= 0 || holder.StartTicks == 0 {
+		return ""
+	}
+	proc := filepath.Join("/proc", strconv.Itoa(holder.PID))
+	if _, err := os.Stat(proc); err != nil {
+		if os.IsNotExist(err) {
+			return EvidenceProcessGone
+		}
+		return ""
+	}
+	ticks, err := startTicks(filepath.Join(proc, "stat"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return EvidenceProcessGone
+		}
+		return ""
+	}
+	if ticks != holder.StartTicks {
+		return EvidenceProcessGone
+	}
+	return ""
+}
+
 // verifyEvidence checks the proof Kudu can check itself. Only same-host
 // evidence is verifiable: a different host is an attestation, recorded and not
 // rejected. A live holder with a reused PID is not gone; a different boot is.
 func verifyEvidence(kind string, holder, self Process) bool {
 	switch kind {
-	case EvidenceBootChanged:
-		return holder.Host != "" && holder.Host == self.Host &&
-			holder.BootID != "" && self.BootID != "" && holder.BootID != self.BootID
-	case EvidenceProcessGone:
-		if holder.Host == "" || holder.Host != self.Host ||
-			holder.BootID == "" || holder.BootID != self.BootID || holder.StartTicks == 0 {
-			return false
-		}
-		proc := filepath.Join("/proc", strconv.Itoa(holder.PID))
-		if _, err := os.Stat(proc); err != nil {
-			return os.IsNotExist(err)
-		}
-		ticks, err := startTicks(filepath.Join(proc, "stat"))
-		if err != nil {
-			return false
-		}
-		return ticks != holder.StartTicks
+	case EvidenceBootChanged, EvidenceProcessGone:
+		return processDeathReason(holder, self) == kind
 	}
 	return false
 }
