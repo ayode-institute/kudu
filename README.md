@@ -55,6 +55,10 @@ contract below. Read [Limits](#limits) before relying on it for valuable work.
 
 A **resource** is an opaque, case-sensitive name chosen by the caller. Kudu
 assigns no structure to it; `alpha`, `bravo` and `widget/1` are equally valid.
+Resources are normalized by trimming surrounding whitespace, deduplicating,
+sorting canonically, and refusing empty names, invalid UTF-8, or control
+characters; labels refuse non-empty invalid UTF-8 keys, control characters in
+keys, and oversized key+value totals.
 
 A **lease** is one claim over one or more resources. A lease names a
 **producer** (the caller's identity), an optional **subject**, **run** and
@@ -72,9 +76,13 @@ that resumes after its lease expired can be distinguished from the current
 holder.
 
 A lease has a **time to live**. The holder renews it before it expires. An
-expired lease is treated as free by the next acquisition, which removes it in
-the same commit. There is no scheduled reaper: expiry and process-death cleanup
-are lazy inside the next acquisition or dequeue commit.
+expired lease is treated as free and removed in an `Acquire`, `Enqueue`,
+`Claim`, or `Expand` commit. There is no scheduled reaper: expired rows and provably dead
+same-host lease-mode claims or queued tickets are cleaned lazily only inside an
+`Acquire`, `Enqueue`, `Claim` or `Expand` commit. `Renew`, `Release`, `Break`,
+`Shrink`, `RenewWait`, `CancelWait`, and all read operations (`Verify`, `Status`,
+`Get`, `History`, `Explain`, `Doctor`) do not prune. An expired ticket stops
+governing conflicts immediately even before physical removal.
 
 A **queue ticket** is a pending request for a lease or lock over one or more
 resources. Tickets are kept in FIFO order in the live document. An earlier
@@ -93,7 +101,7 @@ a named operator decision, may break it:
 
 | Evidence | Meaning |
 |---|---|
-| `process-gone` | same host and boot, the holder's PID is absent |
+| `process-gone` | same host and boot with complete identity fields, the holder's PID is absent or a live PID has a different `StartTicks` (PID reuse) |
 | `boot-changed` | same host, a different boot ID |
 | `holder-stopped` | a caller's attestation that the holder's own liveness record says stopped; Kudu reads no such record, so it is never verified |
 | `operator` | a named human decision |
@@ -101,14 +109,20 @@ a named operator decision, may break it:
 Time passing is **not** evidence, and neither is unreachability: a partition
 must not let a live writer lose its lock. `process-gone` and `boot-changed` are
 verified by Kudu when the holder is on the same host; evidence from another
-host is recorded as an attestation with `verified: false`, not rejected. A
-suspect lock may be reclaimed with any non-operator proof kind. A **held** lock
-may be reclaimed only when the proof is verified — a changed boot, or a PID that
-is gone or reused — so a crashed holder is recovered at once without waiting out
-the window; a held lock whose proof cannot be verified waits for its window or
-an operator break. A lock is exclusive, so every resource it names must have
-capacity 1. It records `suspectAfterSeconds`, `lastSeenAt` and `suspectAt`;
-`expiresAt` is the zero time and `ttlSeconds` is `0`.
+host is accepted as an unverified attestation (`Evidence.Verified` is omitted
+from JSON when false) only where non-operator proof is allowed. A suspect lock
+may be reclaimed with any non-operator proof kind; a held lock rejects unverified
+proof with `ErrLockNotSuspect` and requires verified evidence or an `operator`
+break. A **held** lock may be reclaimed only when the proof is verified — a
+changed boot, or a PID that is gone or reused — so a crashed holder is recovered
+at once without waiting out the window; a held lock whose proof cannot be
+verified waits for its window or an operator break. A lock is exclusive, so
+every resource it names must have capacity 1. It records
+`suspectAfterSeconds`, `lastSeenAt` and `suspectAt`; `expiresAt` is the zero time
+and `ttlSeconds` is `0`. A lock's persisted `status` is changed from `held` to
+`suspect` by lock mutations (`Acquire`, `Renew`, `Release`, `Break`, `Shrink`,
+`Expand`); queue mutations leave the persisted row `held`, while views still
+compute `suspect` from `suspectAt`.
 
 ## Requirements
 
@@ -211,9 +225,12 @@ Every command accepts `--json` for a stable machine-readable result,
 `acquire --json` returns an object with `lease` (the full lease record),
 `token` (omitted when `--token-file` was used), `stateVersion`, `historyError`
 when the history append failed, and `tokenFile` when `--token-file` was
-used. A failed token-file write releases the just-granted lease and fails the
-command. `verify --json` returns `verified`, `reason`, `suspect` and the lease
-view.
+used. A failed token-file write attempts compensating release of the
+just-granted lease (a compensating-release failure is ignored) and fails the
+command; an existing token file fails with an unexpected-error exit (`1`).
+`verify --json` returns `leaseId`, `verified`, `reason`, `suspect`, `checkedAt`,
+`stateSeq` and the `lease` view (`reason`, `suspect` and `lease` are omitted
+when empty).
 
 ## Library
 
@@ -245,28 +262,35 @@ and 10,000 rows). Leaving `HistoryDir` empty keeps the legacy Sassaby history
 table behavior.
 
 `Options.RecentLimit` sets the number of recent transitions kept in the live
-document (1–1,024, default 32). It takes precedence over Kudu's configuration
-file, `$XDG_CONFIG_HOME/kudu/config.json` (defaulting to
-`~/.config/kudu/config.json`, honoring `XDG_CONFIG_HOME`):
+document (1–1,024, default 32). Kudu also reads an optional configuration file
+at `$XDG_CONFIG_HOME/kudu/config.json` (default `~/.config/kudu/config.json`;
+a relative `XDG_CONFIG_HOME` or unset `HOME` is an error):
 
 ```json
 {"recentLimit": 32}
 ```
 
-The config file is optional; an absent file uses 32, and a malformed or
-out-of-range file is refused by `OpenSassaby` (and returned by the first
-operation from `New`). `Options.ConfigPath` overrides the path for tests and
-embedders. Older documents with up to 1,024 recent rows still load and are
-trimmed to the configured limit on the next write.
+The config file accepts only `recentLimit` (unknown fields, empty input, or
+trailing content are refused). An absent file uses 32. The file is read and
+validated even when `Options.RecentLimit` is explicitly set; after it validates,
+the explicit `Options.RecentLimit` wins over the file value. `OpenSassaby`
+refuses a malformed or out-of-range file; with `kudu.New`, the first ordinary
+operation returns that error, while `Doctor` records it as a finding with
+`OK=false` instead of returning an error. `Options.ConfigPath` overrides the
+path for tests and embedders. The CLI exposes neither `--config` nor
+`--recent-limit` and has no environment override. Older documents with up to
+1,024 recent rows still load and are trimmed to the configured limit on the
+next write.
 
 Queue operations share the same holder input and options:
 
 ```go
 ticket, err := client.Enqueue(ctx, kudu.EnqueueRequest{
-    Resources: []string{"alpha"},
-    TTL:       15 * time.Minute,
-    WaitTTL:   15 * time.Minute,
-    Holder:    kudu.HolderInput{Producer: "worker-1"},
+    Resources:      []string{"alpha"},
+    TTL:            15 * time.Minute,
+    WaitTTL:        15 * time.Minute,
+    IdempotencyKey: "worker-1-job-42",
+    Holder:         kudu.HolderInput{Producer: "worker-1"},
 })
 claim, err := client.Claim(ctx, kudu.ClaimRequest{
     TicketID: ticket.Ticket.ID, Token: ticket.Token,
@@ -276,15 +300,30 @@ if !claim.Granted {
 }
 ```
 
-`RenewWait` extends the ticket's wait TTL; `CancelWait` removes it explicitly.
-Wait expiry and a provably dead same-host requester are cleaned lazily in the
-same commit as `Acquire`, `Enqueue`, `Claim` or `Expand`: an absent PID, a
-PID-reused `StartTicks` mismatch, or a changed `BootID` on the same host removes
-all of that process's `ModeLease` claims and queued tickets with a recorded
-reason (`process-gone`, `boot-changed` or `expired`). Different-host or legacy
-entries with incomplete identity stay until their TTL or explicit cancellation.
-`ModeLock` keeps its explicit `Break`/`Reclaim` evidence path and is never
-auto-reaped.
+`EnqueueRequest` also accepts `Mode: ModeLock` and `SuspectAfter` for a lock
+ticket; `Claim` then returns a lock with zero expiry and `SuspectAfterSeconds`.
+`IdempotencyKey` reuses an active ticket with the same holder identity and key
+(`EnqueueResult.Reused` is true and `Token` is omitted) until the ticket is
+claimed or canceled; once consumed, the same key creates a new ticket. Lease and
+wait TTLs default to 900 seconds when zero, and lock suspect windows default to
+15 minutes. `EnqueueResult` carries `Ticket` (`WaitTicketView` with `Position`
+and `Expired`), `Token` on creation and `Reused`; `ClaimResult` carries
+`Granted`, `Lease`, `Token`, `Ticket`, `Blockers`, `WaitersAhead`,
+`StateVersion` and `HistoryError`; ticket ids use
+`tkt_<state seq+1>_<128-bit hex>`.
+
+`RenewWait` extends the ticket's wait TTL (a zero TTL keeps the current wait
+TTL); `CancelWait` removes it explicitly (default reason `"canceled"`). Unknown,
+expired or token-mismatched ticket operations fail with `ErrWaitNotFound`,
+`ErrWaitExpired` or `ErrWaitTokenMismatch`. Wait expiry and a provably dead
+same-host requester are cleaned lazily in the same commit as `Acquire`,
+`Enqueue`, `Claim` or `Expand` only: an absent PID, a PID-reused `StartTicks`
+mismatch, or a changed `BootID` on the same host removes all of that process's
+held `ModeLease` claims and queued tickets (including lock-mode queued tickets)
+with a recorded reason (`process-gone`, `boot-changed` or `expired`).
+Different-host or legacy entries with incomplete identity stay until their TTL
+or explicit cancellation. Held `ModeLock` leases keep their explicit
+`Break`/`Reclaim` evidence path and are never auto-reaped.
 
 ## The lease document
 
@@ -334,7 +373,9 @@ whole on every transition.
       "order": 2,
       "resources": ["alpha"],
       "holder": { … the requester holder and process … },
-      "mode": "lease",
+      "purpose": "…",
+      "labels": {"phase":"prepare"},
+      "idempotencyKey": "…",
       "leaseTtlSeconds": 900,
       "requestedAt": "2026-12-11T12:00:00Z",
       "enqueuedAt": "2026-12-11T12:00:00Z",
@@ -357,16 +398,25 @@ whole on every transition.
   `[{"resource":…,"value":…}]` entry arrays, never as JSON objects, because a
   resource name may contain `/`.
 - `waiters` holds the FIFO queue tickets. An empty queue is written as `[]`.
+  Lease-mode tickets omit `mode`; lock-mode tickets carry `"mode": "lock"` and
+  `suspectAfterSeconds` (and omit `leaseTtlSeconds`). `purpose`, `labels` and an
+  optional `idempotencyKey` are ticket-level fields beside `holder`, not inside
+  it. A lease carries `labels` both at top level and in `holder.labels`.
+- A `waiters` entry with `"mode": "lease"` is not emitted by current writers.
 - `recent` is a bounded copy of the most recent transitions (default 32,
   configurable), used by `status --recent` (`StatusRequest.IncludeRecent`) and
   to reconcile a failed history append. The history segments remain the durable
   audit history. At least the last transition is always kept because it is the
   state-to-history reconciliation anchor.
 - `writer` identifies the process that committed the document, not necessarily
-  the holder.
+  the holder; it also records `bootId` and `startTicks` when available.
 - The live document format is `kudu-lock/v2`; a v2 writer can read a legacy
   `kudu-lock/v1` document and upgrades it on the next write. Older Kudu clients
   refuse v2 rather than silently dropping `waiters`.
+- One commit may record multiple transition rows (for example lazy prunes or
+  suspect observations plus the operation, or a reclaim `break` plus `acquire`).
+  Each row increments the transition `seq`; rows from the same commit share
+  `state.fromVersion`, `state.toVersion` and `writeId`.
 
 A lock row carries `expiresAt` as the zero time and `ttlSeconds` as `0`, and
 adds:
@@ -383,12 +433,15 @@ adds:
 has passed. A read computes the current state from `suspectAt`; the persisted
 row is marked on the next mutation.
 
-The document is read and validated on every operation. A document whose format
-is unknown (an unsupported state), whose leases exceed capacity, whose grants
-carry a fence ahead of its counter, whose queued tickets have duplicate ids or
-non-canonical resources or invalid timing, or whose recent window disagrees
-with its sequence is refused (the rest as corrupt) rather than silently
-repaired.
+The document is read and validated on every operation that loads it for reading
+or mutation. A document whose format is unknown (an unsupported state), whose
+leases exceed capacity, whose grants carry a fence ahead of its counter, whose
+queued tickets have duplicate ids or non-canonical resources or invalid timing,
+or whose recent window disagrees with its sequence is refused (the rest as
+corrupt) rather than silently repaired. `Init` only checks existence/readability
+of an existing `_leases/@state` on conflict, and `Doctor` converts load or
+validation failures into findings rather than returning them as operation
+errors.
 
 ## The lease id is a capability
 
@@ -413,8 +466,10 @@ a process verify or read a lease, which is what a protected service needs.
   that id. The CLI does not set `IncludeIDs`, so `kudu status` shows an id only
   when `--lease` or `--ticket` names it.
 - No `LeaseView` carries `tokenHash`; the raw `Lease` returned by `Acquire`,
-  `Renew`, `Release`, `Shrink`, `Expand` and `Break` does (the hash of a token
-  the holder already has).
+  `Claim`, `Renew`, `Release`, `Shrink`, `Expand` and `Break` does (the hash of
+  the minted token, not the raw token). `Break` returns the raw removed lease to
+  an actor that did not hold the token, and `Shrink` omits `Lease` when it ends
+  the lease by dropping its last resource.
 
 ## History
 
@@ -422,8 +477,9 @@ When `HistoryDir` is configured, each transition is appended to a flat JSONL
 segment named `@history-YYYYMMDD-NNNN.jsonl` under that directory, where the day
 is the UTC date of the transition's commit time. Segments start at `0001` for
 each day and rotate when adding the next row would exceed the byte limit
-(default 8 MiB) or when the row limit (default 10,000 rows) is reached. A UTC
-day change starts a new segment series for the new day. Segments are written
+(default 8 MiB, only when the current segment is non-empty; a single row larger
+than the limit is still written whole) or when the row limit (default 10,000
+rows) is reached. A UTC day change starts a new segment series for the new day. Segments are written
 with `O_APPEND` and one `fsync` per row under a directory lock; an append never
 reads, copies, hashes or rewrites an existing segment.
 
@@ -441,11 +497,16 @@ daily tables remain readable and are merged with flat segments by `history`,
 rewrite of old files. New rows are written only to the configured destination.
 
 This version performs no retention or deletion. The `history` block in the
-document records `retentionDays`, `oldestRetainedDay` and the last retention
-actor for a future retention command, but nothing is removed automatically.
-`doctor` checks that the history files contain the transitions still present in
-the recent window, and `doctor --fix` re-appends a recent row that is missing
-from its destination and day.
+document records `retentionDays`, `oldestRetainedDay` (format `YYYYMMDD`),
+`lastRetentionAt` and `lastRetentionBy` for a future retention command; no
+retention API or command exists and nothing is removed automatically. `doctor`
+checks that the history files contain the transitions still present in the
+recent window, that sequence numbers are not duplicated or gapped, that history
+does not run ahead of or end before the state sequence, that history files are
+readable, and that `_leases` contains no unexpected entries; it is read-only
+and does not prune waiters. `doctor --fix` re-appends a recent row that is
+missing from its destination and day. Load and validation errors are reported as
+findings (`OK=false`), not returned as a Go error.
 
 ## Transitions
 
@@ -466,8 +527,7 @@ Every history row has this shape:
     "requestedAt": "2026-12-11T12:00:00Z",
     "acquiredAt": "2026-12-11T12:00:00Z",
     "expiresAt": "2026-12-11T12:15:00Z",
-    "ttlSeconds": 900,
-    "waitedMillis": 0
+    "ttlSeconds": 900
   },
   "state": {
     "seq": 2,
@@ -486,7 +546,7 @@ Every history row has this shape:
 | `genesis` | the document was initialized |
 | `acquire` | a lease was granted, either directly or from a queued `ticketId` |
 | `enqueue` | a queue ticket was created |
-| `renew` | a lease expiry or queued ticket wait TTL was extended |
+| `renew` | a lease expiry or queued ticket wait TTL was extended, or a lock heartbeat was sent |
 | `release` | a lease ended, including by shrinking its last resource |
 | `shrink` | named resources were dropped from a lease |
 | `expand` | named resources were added to a held lease |
@@ -500,10 +560,17 @@ names the observer in `by` and keeps the holder in `holder`. `mode` is `lock` on
 lock rows and absent on lease rows.
 
 `state.fromVersion` and `state.toVersion` name the content versions of the
-document before and after the commit. `state.seq` is the document sequence the
-transition produced. `timing.releasedAt` and `timing.holdMillis` are present on
-release and expiry; `timing.waitedMillis` measures how long the caller waited
-before the grant.
+document before and after the commit; `fromVersion` is omitted for genesis.
+`state.seq` is the document sequence the transition produced, and a single
+commit may emit several rows for lazy prunes, suspect observations or a reclaim
+`break`+`acquire`, each with its own `seq` and the same version pair/write id.
+`timing.releasedAt` and `timing.holdMillis` are present on release, break and
+expiry where applicable: ticket expiry/cancel rows carry `releasedAt` and
+`waitedMillis` but no `holdMillis`; break rows carry `releasedAt` and
+`holdMillis`; a non-terminal shrink row also sets `releasedAt`.
+`timing.waitedMillis` measures how long a claim waited from the ticket's
+`requestedAt` (and ticket expiry/cancel measure from `enqueuedAt`), and is
+omitted when zero.
 
 An `expire` row names the detector in `by`, preserves the removed holder in
 `holder`, and records `reason` one of `expired`, `process-gone` or
@@ -527,9 +594,9 @@ lease holds after the expansion, the added names included, in `remaining`.
 | `kudu shrink` | drop named resources from a lease using its holder token |
 | `kudu expand` | add named resources to a lease using its holder token |
 | `kudu verify` | report whether a lease currently holds the named resources |
-| `kudu status` | show current leases/locks, state and expiries (fences in `--json`) |
+| `kudu status` | show current leases/locks, state and expiries (fences in `--json` per lease; `--recent` in JSON) |
 | `kudu history` | show recorded transitions for a day or range |
-| `kudu explain` | show one lease's current view, full lifecycle and, for a lock, its reclaim evidence |
+| `kudu explain` | show one lease's current view, full lifecycle and, for a live lock, its reclaim guidance (historical break evidence is in JSON transitions) |
 | `kudu doctor` | check the document against its history |
 
 Common flags:
@@ -539,10 +606,24 @@ Common flags:
   history directory. If omitted, legacy Sassaby history tables are used.
 - `--json` prints a stable JSON result.
 - `--token-file PATH` writes (on acquire) or reads (on renew, release, shrink,
-  expand) the holder token. Tokens are not accepted on the command line.
-- `kudu status` accepts `--resource`, `--lease`, `--ticket` and `--recent` and
-  shows the queue after the leases; `kudu history` accepts `--lease`,
-  `--ticket`, `--subject` and `--limit`.
+  expand) the holder token. Tokens are not accepted on the command line; an
+  existing token file is never overwritten.
+- `kudu acquire --run`, `--instance` add holder identity fields; default lease
+  TTL is 15m and default lock suspect window is 15m. `kudu renew --ttl 0`
+  keeps the current TTL.
+- `kudu status` accepts `--resource`, `--lease`, `--ticket` and `--recent`, and
+  shows the queue after the leases. `--recent` includes the recent window only
+  in `--json` output; plain output omits state sequence, policy and fences, and
+  fences appear only per lease in JSON `resources[].fence`. `--lease`
+  suppresses waiters and `--ticket` suppresses leases.
+- `kudu history` accepts `--day`, `--since`, `--until`, `--resource`, `--lease`,
+  `--ticket`, `--subject` and `--limit`; with no range it defaults to today
+  (an `--until` bound alone selects up to that day).
+- `kudu explain LEASE_ID` takes the lease id as a positional argument. For a
+  live lock it shows reclaim guidance (the evidence kinds that would be
+  accepted), not historical proof; recorded break evidence is in the JSON
+  transitions and is not printed by the plain transition table.
+- `--version`, `version`, `help` and no-argument usage exit `0`.
 - `--ttl` is refused in lock mode; a lock heartbeat renews itself. Queue
   operations are a library API: use `Enqueue`, `Claim`, `RenewWait` and
   `CancelWait` from the long-lived process that owns the request.
@@ -558,8 +639,9 @@ Lock flags:
   `--evidence-detail` carry the proof. Reclaim is proof-only: `operator` evidence
   is refused there; use `kudu break` for a named operator decision.
 - `kudu break --lease ID --evidence-kind KIND --evidence-detail TEXT
-  --producer ACTOR [--reason TEXT]` breaks a lock without acquiring it. A held
-  lock requires `--evidence-kind operator`; a suspect lock accepts any kind.
+  --producer ACTOR [--subject SUBJECT] [--reason TEXT]` breaks a lock without
+  acquiring it. A held lock requires `--evidence-kind operator`; a suspect lock
+  accepts any kind.
 
 `kudu init` creates `_leases`; if the directory already exists without a
 document, it refuses and requires an operator to resolve the partial state.
@@ -587,17 +669,21 @@ Consequences:
 - **A resource set is one transaction.** A lease that names several resources
   is granted in one commit; there is no partial hold and no lock-ordering
   deadlock.
-- **Exactly one caller wins a contended resource.** Direct acquisitions behind
-a held claim receive a `DeniedError` naming each blocker; behind an overlapping
-queued ticket they receive a `QueueRequiredError` (`ErrQueueRequired`) and must
-enqueue rather than bypass FIFO. A queued `Claim` returns a non-error pending
-result while an earlier overlapping ticket or a held claim blocks it. Held
-leases are never preempted.
+- **Exactly one caller wins a contended resource.** `Acquire` (including
+  reclaim) and `Expand` first reject with a `QueueRequiredError`
+  (`ErrQueueRequired`) when an active overlapping queue ticket exists, even if a
+  held lease or lock also blocks the resource; they must enqueue rather than
+  bypass FIFO. With no overlapping ticket, direct acquisitions behind a held
+  claim receive a `DeniedError` naming each blocker. A queued `Claim` returns a
+  non-error pending result while an earlier overlapping ticket or a held claim
+  blocks it. Held leases are never preempted.
 - **The document is not held open for the life of a lease.** A lease is a
   record; only a read or a commit touches the file, for milliseconds.
 - **History is a copy, not the authority.** The document write is authoritative;
-  a failed history append is reported and the row remains in the recent window
-  for `doctor --fix`.
+  a failed history append is reported and the row remains in the bounded recent
+  window for `doctor --fix` only until evicted by later transitions (or the
+  configured `recentLimit`); evicted failed rows cannot be recovered by
+  `doctor`.
 
 The document uses one compare-and-swap target for all resources. Splitting it
 into one file per resource would require a multi-file transaction and would
@@ -630,18 +716,21 @@ token.
 
 | Code | Meaning |
 |---|---|
-| `0` | success |
-| `1` | unexpected error or doctor findings (including a corrupt or unreadable document reported by `kudu doctor`) |
+| `0` | success (including `--help`, `--version`, `version`, and no-argument usage) |
+| `1` | unexpected error or doctor findings (including a corrupt or unreadable document reported by `kudu doctor`, and an `os.Stat` failure on an absent/unstatable root) |
 | `2` | invalid request or invalid resource, or an unknown subcommand |
-| `3` | acquisition or reclaim denied because resources are held, or queue-required behind a queued ticket |
+| `3` | denied or queue-required behind a queued ticket (`ErrDenied`, `ErrQueueRequired`), reclaim refused (`ErrReclaim`), or lock not suspect/unverified proof (`ErrLockNotSuspect`) |
 | `4` | lease or ticket not found/expired/released/broken, or holder/ticket token mismatch |
-| `5` | store unobservable, corrupt, contended, or not a mount |
+| `5` | store unobservable, corrupt, contended, or not a mount; history/read/not-found errors (`ErrHistory`, `ErrNotFound`) |
 | `6` | initialization conflict |
 
-`verify` exits `0` for a positive result and `4` for a negative one; an
-unreadable store exits `5`. The JSON result is printed for the positive and
-negative results; an unreadable store prints the error instead of JSON. A
-flag-parse error (unknown flag or malformed value) exits `1`.
+`verify` exits `0` for a positive result and `4` for a negative one; a
+non-directory or non-FUSE store, corrupt/unsupported/contended document, or a
+history error exits `5`, while an `os.Stat` failure on an absent/unstatable root
+follows the unexpected-error path (exit `1`). The JSON result is printed for the
+positive and negative results; an unreadable store prints the error instead of
+JSON. `history` and `explain` print collected results before exiting `5` on
+`ErrHistory`. A flag-parse error (unknown flag or malformed value) exits `1`.
 
 ## Limits
 
@@ -662,32 +751,37 @@ flag-parse error (unknown flag or malformed value) exits `1`.
   operator action.
 - **No scheduled reaping.** This version does not run a reaper and offers no
   manual sweep command. An expired lease is reported as expired and is removed
-  by the next acquisition's commit. A lock is never removed by time: it is
-  released by its holder or broken with evidence. A queued ticket's wait TTL is
-  renewable with `RenewWait` rather than an absolute deadline; a silent ticket
-  expires and is removed lazily by the next acquisition/dequeue. Same-host
-  process death is also cleaned lazily in that commit. There is no background
-  reaper or continuous scan.
+  lazily only by a later `Acquire`, `Enqueue`, `Claim` or `Expand` commit; reads
+  and other mutations do not prune. A held lock is never removed by time: it is
+  released by its holder or broken with evidence, and held `ModeLock` leases are
+  never auto-reaped. A queued ticket (including a lock-mode ticket) is renewable
+  with `RenewWait` rather than an absolute deadline; a silent ticket expires and
+  stops governing conflicts immediately, then is removed lazily by the next
+  `Acquire`/`Enqueue`/`Claim`/`Expand`. Same-host process death with complete
+  identity is cleaned lazily in that commit. There is no background reaper or
+  continuous scan.
 - **Queue fairness is strict FIFO.** An earlier pending ticket blocks a later
   ticket or direct acquisition for any shared resource; disjoint resource sets
   proceed independently. There is no aging, priority or preemption in this
   version. Wait TTL exists to remove silent waiters, not to evict a live waiter
   that is still renewing.
 - **No daemon.** Every caller uses the library or command line tool directly.
-  The mounted store is the rendezvous; there is no service to keep alive. Each
-  command-line invocation is its own process, so a lease created by `kudu` is
-  provably gone once that process exits; use the library from a long-lived
-  process when a lease or queued ticket must survive across operations, and
-  expect the next `Acquire`/`Claim`/`Enqueue`/`Expand` to reap a dead process's
-  claims.
+  The mounted store is the rendezvous; there is no service to keep alive. A
+  lease created by a CLI invocation is not removed merely because that process
+  exits: it remains visible until its TTL expires or a later
+  `Acquire`/`Enqueue`/`Claim`/`Expand` prunes it as `process-gone` (provided the
+  recorded process identity is complete). Use the library from a long-lived
+  process when a lease or queued ticket must survive across operations. Lock
+  leases persist until explicitly released, broken, or reclaimed.
 - **Clock skew.** Timestamps are stamped by the committing process. `seq` is
   the ordering authority. Callers on different hosts should keep their clocks
   synchronized.
 - **Explicit bounds.** One claim names at most 128 resources; a resource name is
   at most 1,024 bytes; purpose 4,096; each holder identity field 1,024; labels
   8,192; break evidence detail 2,048. A lease TTL and wait TTL are each 60–3,600
-  seconds; the live recent window is 1–1,024 transitions (default 32); one
-  history query spans at most 3,660 days.
+  seconds; the live recent window is 1–1,024 transitions (default 32). History
+  queries read the requested range from available files; no day-span cap is
+  enforced in this version.
 - **History retention is manual.** Flat segments and legacy daily files are
   append-only and are never deleted automatically. Long retention is a policy of
   not deleting them. Flat segment rotation bounds individual files, not the
